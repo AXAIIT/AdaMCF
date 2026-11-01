@@ -205,6 +205,28 @@ class PhiTrainingTests(unittest.TestCase):
 
 
 class CorpusWorkflowTests(unittest.TestCase):
+    def test_source_audit_deduplicates_roles_and_excludes_evaluation_overlap(self):
+        import prepare_phi2_benchmark_data as prep
+        phrase=' '.join('token'+str(i) for i in range(13))
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);source=root/'source';target=root/'audit'
+            rows={'validation':['Keep validation'],'alpha':['Keep alpha','KEEP VALIDATION'],
+                  'pruning':['Keep alpha','Keep training',phrase],'recovery':['Keep training','Keep recovery']}
+            for role,texts in rows.items():
+                folder=source/'c4/jsonl'/role;folder.mkdir(parents=True)
+                (folder/'part.json').write_text(''.join(json.dumps({'text':text})+'\n' for text in texts))
+            wiki=source/'wikitext2/wikitext-2-raw-v1/test-00000-of-00001.parquet'
+            wiki.parent.mkdir(parents=True);wiki.write_bytes(b'fixture')
+            protocol=root/'protocol.json';protocol.write_text(json.dumps({'tasks':[]}))
+            class Table:
+                def to_pylist(self):return [{'text':phrase}]
+            with patch('pyarrow.parquet.read_table',return_value=Table()):
+                prep.audit_corpus(SimpleNamespace(source_root=source,output=target,protocol=protocol))
+            counts=json.loads((target/'source_audit.json').read_text())['counts']
+            for role in rows:self.assertEqual(counts[role+':accepted'],1)
+            self.assertEqual(counts['pruning:potential_eval_overlap'],1)
+            self.assertEqual(counts['alpha:duplicate'],1)
+
     def test_sliding_ppl_counts_every_target_once(self):
         from evaluate_phi2_benchmarks import sliding_window_nll
         class Constant:

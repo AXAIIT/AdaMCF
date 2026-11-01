@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import re
 import sys
 from transformers import AutoTokenizer
 HERE=Path(__file__).resolve().parent
@@ -240,6 +241,61 @@ def prepare_corpus(args):
     db.close()
 
 
+def _audit_norm(text):return ' '.join(text.casefold().split())
+def _audit_words(text):return re.findall(r'\w+',text.casefold())
+def _audit_sha(text):return hashlib.sha256(text.encode()).hexdigest()
+def audit_corpus(args):
+    from collections import Counter
+    import pyarrow.parquet as pq
+    import sqlite3,time
+    ROOT=args.source_root;OUT=args.output;PROTOCOL=args.protocol
+    OUT.mkdir(exist_ok=False)
+    db=sqlite3.connect(OUT/'dedup.sqlite')
+    db.execute('pragma journal_mode=WAL');db.execute('pragma synchronous=NORMAL')
+    db.execute('create table docs(hash text primary key,role text,path text,line integer) without rowid')
+    # 仅使用公开评测输入文本，不读取答案/评分来决定保留哪些训练文档。
+    protected=set();files={}
+    for item in json.loads(PROTOCOL.read_text())['tasks']:
+        path=Path(item['local_file']);files[str(path)]=hashlib.sha256(path.read_bytes()).hexdigest()
+        for row in pq.read_table(path).to_pylist():
+            for key in ('question','passage','goal','ctx','sentence','fact1'):
+                text=row.get(key)
+                if isinstance(text,str):
+                    tokens=_audit_words(text)
+                    protected.update(tuple(tokens[i:i+13]) for i in range(len(tokens)-12))
+    path=ROOT/'wikitext2/wikitext-2-raw-v1/test-00000-of-00001.parquet'
+    files[str(path)]=hashlib.sha256(path.read_bytes()).hexdigest()
+    for row in pq.read_table(path).to_pylist():
+        tokens=_audit_words(row['text']);protected.update(tuple(tokens[i:i+13]) for i in range(len(tokens)-12))
+    counts=Counter();sources={};started=time.time()
+    def status(state):
+        (OUT/'audit_status.json').write_text(json.dumps({'state':state,'counts':dict(counts),
+            'elapsed_seconds':time.time()-started},indent=2))
+    for role in ('validation','alpha','pruning','recovery'):
+        for path in sorted((ROOT/'c4/jsonl'/role).glob('*.json')):
+            digest=hashlib.sha256();n=0
+            with path.open('rb') as stream:
+                for n,line in enumerate(stream,1):
+                    digest.update(line);row=json.loads(line);text=row['text'];clean=_audit_norm(text)
+                    counts[role+':raw']+=1
+                    if not clean:counts[role+':empty']+=1;continue
+                    key=_audit_sha(clean)
+                    if db.execute('select 1 from docs where hash=?',(key,)).fetchone():
+                        counts[role+':duplicate']+=1;continue
+                    tokens=_audit_words(text)
+                    if any(tuple(tokens[i:i+13]) in protected for i in range(len(tokens)-12)):
+                        counts[role+':potential_eval_overlap']+=1;continue
+                    db.execute('insert into docs values(?,?,?,?)',(key,role,str(path),n))
+                    counts[role+':accepted']+=1
+                    if n%10000==0:db.commit();status('auditing_'+role)
+            db.commit();sources[str(path)]={'rows':n,'sha256':digest.hexdigest()}
+            status('auditing_'+role)
+    (OUT/'source_audit.json').write_text(json.dumps({'state':'completed','counts':dict(counts),
+        'sources':sources,'evaluation_sources':files,'overlap_policy':'normalized word 13-gram match, conservative exclusion; not a semantic contamination guarantee',
+        'dedup_policy':'casefold and whitespace normalized full-document SHA256; validation > alpha > pruning > recovery',
+        'elapsed_seconds':time.time()-started},indent=2))
+    db.close();status('completed')
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output',type=Path,required=True)
@@ -248,6 +304,8 @@ def main():
     p.add_argument('--max-length',type=int,default=2048);p.add_argument('--seed',type=int,default=42)
     p.add_argument('--train-per-task',type=int,default=768)
     p.add_argument('--alpha-per-task',type=int,default=64);p.add_argument('--eval-per-task',type=int,default=64)
+    p.add_argument('--audit-only',action='store_true')
+    p.add_argument('--source-root',type=Path,default=Path('/adminGroup/datasets_source203/llm_pruning'))
     p.add_argument('--corpus-workers',type=int,default=8)
     p.add_argument('--corpus-root',type=Path,help='已完成 source_audit.json 的 C4/Alpaca 新配方目录')
     p.add_argument('--alpaca-source',type=Path,default=Path('/adminGroup/datasets_source203/llm_pruning/alpaca/alpaca_data.json'))
@@ -255,7 +313,8 @@ def main():
     p.add_argument('--corpus-eval-samples',type=int,default=256)
     p.add_argument('--alpaca-eval-fraction',type=float,default=.05)
     args=p.parse_args()
-    if args.corpus_root:prepare_corpus(args)
+    if args.audit_only:audit_corpus(args)
+    elif args.corpus_root:prepare_corpus(args)
     else:prepare(args)
 
 
