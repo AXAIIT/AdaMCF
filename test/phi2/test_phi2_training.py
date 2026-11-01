@@ -204,5 +204,68 @@ class PhiTrainingTests(unittest.TestCase):
                             shutil.copy2(output/relative,target)
 
 
+class CorpusWorkflowTests(unittest.TestCase):
+    def test_sliding_ppl_counts_every_target_once(self):
+        from evaluate_phi2_benchmarks import sliding_window_nll
+        class Constant:
+            def __call__(self,**kwargs):return SimpleNamespace(loss=torch.tensor(0.69314718056))
+        result=sliding_window_nll(Constant(),torch.arange(19).reshape(1,-1),'cpu',8,4)
+        self.assertEqual(result['scored_tokens'],18)
+        self.assertAlmostEqual(result['ppl'],2.,places=6)
+
+    def test_corpus_preparation_and_full_three_stage_epoch_pipeline(self):
+        import sqlite3
+        import hashlib
+        import prepare_phi2_benchmark_data as prep
+        import pretrain_phi2_pruning as entry
+        from phi2_data import PreparedDataset,load_manifest
+        with tempfile.TemporaryDirectory() as tmp,contextlib.redirect_stdout(io.StringIO()):
+            root=Path(tmp);model_dir=root/'model';model_dir.mkdir()
+            tiny_model().save_pretrained(model_dir);tokenizer().save_pretrained(model_dir)
+            source=root/'audit';source.mkdir();db=sqlite3.connect(source/'dedup.sqlite')
+            db.execute('create table docs(hash text primary key,role text,path text,line integer)')
+            sources={}
+            for role,n in [('validation',2),('alpha',4),('pruning',12),('recovery',12)]:
+                path=source/(role+'.json')
+                rows=[{'text':role+' '+('w2 '*80)+f'w{i}'} for i in range(n)]
+                path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+                sources[str(path)]={'sha256':file_sha256(path)}
+                for i,row in enumerate(rows,1):
+                    h=hashlib.sha256(row['text'].encode()).hexdigest()
+                    db.execute('insert into docs values(?,?,?,?)',(h,role,str(path),i))
+            db.commit();db.close()
+            (source/'source_audit.json').write_text(json.dumps({'state':'completed','sources':sources}))
+            alpaca=root/'alpaca.json'
+            alpaca.write_text(json.dumps([{'instruction':f'w{i}','input':'','output':'w3 w4'} for i in range(100)]))
+            output=root/'data'
+            args=SimpleNamespace(corpus_root=source,output=output,model_dir=model_dir,max_length=64,
+                seed=42,corpus_eval_samples=2,corpus_alpha_samples=4,alpaca_source=alpaca,
+                alpaca_eval_fraction=.1,corpus_workers=2,protocol=PHI2_DIR/'evaluation_protocol.json')
+            class EmptyTable:
+                def to_pylist(self):return []
+            with patch('pyarrow.parquet.read_table',return_value=EmptyTable()):prep.prepare_corpus(args)
+            manifests={name:load_manifest(output/name) for name in ('pruning','c4_recovery','alpaca_recovery')}
+            c4=PreparedDataset(output/'pruning','train',manifests['pruning'])
+            self.assertTrue(all(row['labels']==row['input_ids'] for row in c4))
+            instructions=PreparedDataset(output/'alpaca_recovery','train',manifests['alpaca_recovery'])
+            self.assertTrue(all(row['labels'][0]==-100 and row['labels'][-1]==127 for row in instructions))
+            recovery=RecoveryConfig(enabled=True,steps=2,rank=2,dropout=0,warmup_steps=0,
+                one_epoch=True,select_best_checkpoint=True,gradient_accumulation_steps=2,eval_every=1)
+            cfg=PruningConfig(pruning_mode='ffn',paper_budget_from_data=True,independent_importance=True,
+                post_pruning_steps=0,log_every=100,recovery=asdict(recovery),
+                recovery_stages=[{'name':'c4_general','data_dir':'../c4_recovery'},
+                                 {'name':'alpaca_instruction','data_dir':'../alpaca_recovery'}])
+            config=root/'config.json';config.write_text(json.dumps(asdict(cfg)))
+            result=entry.main(SimpleNamespace(config=config,model_dir=model_dir,data_dir=output/'pruning',
+                output=root/'result',device='cpu',export_format=None,log_every=None))
+            self.assertEqual(len(result['recovery']['stages_results']),2)
+            for stage in result['recovery']['stages_results']:
+                self.assertTrue(stage['base_parameters_unchanged']);self.assertTrue(stage['one_epoch'])
+                self.assertIsNotNone(stage['selected_checkpoint_step'])
+            budget=json.loads((root/'result/stage1_pruning/paper_budget.json').read_text())
+            self.assertEqual(sum(budget[key] for key in ('warmup_steps','hybrid_training_steps','post_pruning_steps')),len(c4))
+            self.assertEqual(budget['sampling_steps'],10)
+
+
 if __name__=='__main__':
     unittest.main()

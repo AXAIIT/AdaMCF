@@ -172,6 +172,21 @@ class AdaptiveCRICMixin:
 
     @torch.no_grad()
     def compute_importance_scores(self, **kwargs):
+        closure=getattr(self,'importance_loss_closure',None)
+        if closure is not None:
+            parameters=[p for group in self.param_groups for p in group['params']]
+            gradients=[p.grad for p in parameters]
+            variants=[group.get('grad_variant') for group in self.param_groups]
+            try:
+                for p in parameters:p.grad=None
+                with torch.enable_grad():closure().backward()
+                self.preview_grad_variant()  # 独立评分梯度不推进优化器动量。
+                return HESSO.compute_importance_scores(self,**kwargs)
+            finally:
+                for p,gradient in zip(parameters,gradients):p.grad=gradient
+                for group,variant in zip(self.param_groups,variants):
+                    if variant is None:group.pop('grad_variant',None)
+                    else:group['grad_variant']=variant
         # 复用已验证的五准则计算和全局归一化，不调用 HESSO 的构造或时间流程。
         HESSO.compute_importance_scores(self, **kwargs)
 

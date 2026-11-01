@@ -8,6 +8,7 @@ from functools import partial
 import hashlib
 import json
 from pathlib import Path
+from collections.abc import Sequence
 
 import torch
 from torch.utils.data import Dataset
@@ -39,11 +40,31 @@ def load_manifest(directory):
     return manifest
 
 
+class IndexedRows(Sequence):
+    """大型冻结 JSONL 只保留行偏移；避免一次加载数十 GB token 列表。"""
+    def __init__(self,path):
+        from array import array
+        self.path=path;self.offsets=array('Q')
+        with path.open('rb') as stream:
+            while True:
+                position=stream.tell()
+                if not stream.readline():break
+                self.offsets.append(position)
+    def __len__(self):return len(self.offsets)
+    def __getitem__(self,index):
+        if isinstance(index,slice):return [self[i] for i in range(*index.indices(len(self)))]
+        with self.path.open('rb') as stream:
+            stream.seek(self.offsets[index]);return json.loads(stream.readline())
+    def __iter__(self):
+        with self.path.open(encoding='utf-8') as stream:
+            for line in stream:yield json.loads(line)
+
+
 class PreparedDataset(Dataset):
     def __init__(self, directory, split, manifest):
         info = manifest['splits'][split]
         path = Path(directory) / info['file']
-        self.rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        self.rows = IndexedRows(path) if path.stat().st_size>64*1024**2 else [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
         if [row['row_id'] for row in self.rows] != info['row_ids']:
             raise ValueError(f'{split} 的样本顺序与清单不一致。')
         if len(self.rows) != info['rows']:

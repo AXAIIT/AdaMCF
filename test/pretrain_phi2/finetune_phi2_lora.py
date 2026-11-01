@@ -29,6 +29,8 @@ from phi2_data import PreparedDataset, collate_examples, file_sha256, load_manif
 
 @dataclass
 class RecoveryConfig:
+    one_epoch: bool = False
+    select_best_checkpoint: bool = False
     """训练步数按 optimizer.step 计；默认禁用以兼容既有剪枝配置。"""
     enabled: bool = False
     seed: int = 44
@@ -243,6 +245,9 @@ def run_recovery(base_dir, data_dir, output, config, device, export_format='safe
         base.config.use_cache = False
         base_parameters = list(base.named_parameters())
         before_hash = parameter_fingerprint(base_parameters)
+        if config.one_epoch:
+            config.steps=math.ceil(len(train_loader)/config.gradient_accumulation_steps)
+            config.warmup_steps=min(config.steps-1,max(0,round(config.steps*.03)))
         baseline = evaluate_response_loss(base,eval_loader,device)
         model, trainable = attach_lora(base,config)
         before_adapter = parameter_fingerprint(trainable)
@@ -261,15 +266,18 @@ def run_recovery(base_dir, data_dir, output, config, device, export_format='safe
                   trainable_parameters=sum(p.numel() for _,p in trainable),trainable_tensors=len(trainable),
                   internal_eval_before=baseline,packages={k:importlib.metadata.version(k) for k in ('peft','torch','transformers')})
         iterator = iter(train_loader)
+        remaining=len(train_loader)
+        best_loss=float("inf");best_state=None;best_step=None
         started = time.perf_counter()
         with (output/'finetuning_trace.jsonl').open('w',encoding='utf-8',buffering=1) as trace:
             for step in range(1,config.steps+1):
                 cpu_batches = []
-                for _ in range(config.gradient_accumulation_steps):
+                for _ in range(min(config.gradient_accumulation_steps,remaining) if config.one_epoch else config.gradient_accumulation_steps):
                     try:batch=next(iterator)
                     except StopIteration:
                         iterator=iter(train_loader);batch=next(iterator)
                     cpu_batches.append(batch)
+                    remaining-=1
                 counts = [int((b['labels'][:,1:] != -100).sum()) for b in cpu_batches]
                 token_count = sum(counts)
                 if not token_count:raise ValueError('恢复批次没有监督 token。')
@@ -290,10 +298,17 @@ def run_recovery(base_dir, data_dir, output, config, device, export_format='safe
                         'base_gradients_present':False,'elapsed_seconds':time.perf_counter()-started}
                 if step%config.eval_every==0 or step==config.steps:
                     record['internal_eval']=evaluate_response_loss(model,eval_loader,device)
+                    if config.select_best_checkpoint and record['internal_eval']['response_nll']<best_loss:
+                        best_loss=record['internal_eval']['response_nll'];best_step=step
+                        best_state={name:p.detach().cpu().clone() for name,p in trainable}
+                        model.save_pretrained(output/'best_adapter',safe_serialization=True)
                 trace.write(json.dumps(record)+'\n')
                 if step==1 or step%config.log_every==0 or 'internal_eval' in record:
                     log_stage(output,'阶段二训练','仅 LoRA 更新进度；此处不是七任务准确率。',**record,**memory_stats(device))
                 write_json(output/'status.json',{'state':'running',**record})
+        if best_state is not None:
+            with torch.no_grad():
+                for name,p in trainable:p.copy_(best_state[name].to(p.device))
         after_hash=parameter_fingerprint(base_parameters)
         after_adapter=parameter_fingerprint(trainable)
         if before_hash != after_hash:raise AssertionError('LoRA 恢复改变了冻结基座。')
@@ -318,7 +333,7 @@ def run_recovery(base_dir, data_dir, output, config, device, export_format='safe
         result={'state':'training_completed','lora_recovery_performed':True,'full_benchmark_evaluated':False,
                 'base_parameters_unchanged':True,'adapter_parameters_changed':True,
                 'base_parameter_sha256_before':before_hash,'base_parameter_sha256_after':after_hash,
-                'steps':config.steps,'dtype':'float32','internal_eval_before':baseline,'internal_eval_after':recovered_eval,
+                'selected_checkpoint_step':best_step,'one_epoch':config.one_epoch,'steps':config.steps,'dtype':'float32','internal_eval_before':baseline,'internal_eval_after':recovered_eval,
                 'export_format':export_format,'adapter_package':str(output/'adapter')}
         write_json(output/'training_result.json',result)
         result.update(export_recovered_model(model,tokenizer,architecture,output,export_format,
@@ -340,7 +355,7 @@ def main():
     parser.add_argument('--data-dir',type=Path)
     parser.add_argument('--output',type=Path)
     parser.add_argument('--finalize-only',type=Path,help='已完成训练的 LoRA 目录；只续做合并导出，不训练。')
-    parser.add_argument('--config',type=Path,default=HERE/'phi2_two_stage_smoke_config.json')
+    parser.add_argument('--config',type=Path,default=HERE/'phi2_c4_alpaca_config.json')
     parser.add_argument('--device',default='cuda:0')
     parser.add_argument('--export-format',choices=('pt','safetensors','onnx'),default='safetensors')
     args=parser.parse_args()

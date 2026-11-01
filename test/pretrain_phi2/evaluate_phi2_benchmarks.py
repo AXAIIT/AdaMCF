@@ -119,14 +119,54 @@ def main():
     p.add_argument('--output',type=Path,required=True);p.add_argument('--device',default='cuda:0')
     p.add_argument('--batch-size',type=int,default=1);p.add_argument('--limit',type=int,default=None)
     p.add_argument('--tasks',nargs='+');p.add_argument('--resume',action='store_true')
+    p.add_argument('--wikitext-ppl',type=Path,help='完整 wikitext-2-raw-v1 test parquet，独立滑窗 PPL')
+    p.add_argument('--ppl-stride',type=int,default=512)
     args=p.parse_args()
     if args.batch_size<1 or args.limit is not None and args.limit<1:p.error('batch-size/limit 必须为正。')
-    try:evaluate(args)
+    try:
+        if args.wikitext_ppl:evaluate_wikitext(args)
+        else:evaluate(args)
     except Exception as error:
         if getattr(args,'created_output',False) or args.resume:
             write_json(args.output/'failure.json',{'state':'failed','error':repr(error)})
             logging.exception('评测失败，已完成任务的独立结果保留。')
         raise
+
+
+def sliding_window_nll(model,ids,device,max_length=2048,stride=512):
+    """滑窗只对新增目标计分；按 causal shift 后实际标签数汇总。"""
+    if not 1<=stride<max_length:raise ValueError('PPL stride 必须小于上下文长度。')
+    total=0.;count=0;previous_end=0
+    for begin in range(0,ids.shape[1],stride):
+        end=min(begin+max_length,ids.shape[1]);fresh=end-previous_end
+        batch=ids[:,begin:end].to(device);labels=batch.clone()
+        labels[:,:-fresh]=-100
+        tokens=int((labels[:,1:]!=-100).sum())
+        with torch.no_grad():loss=model(input_ids=batch,labels=labels,use_cache=False).loss
+        if not torch.isfinite(loss):raise ValueError('PPL loss 非有限。')
+        total+=float(loss)*tokens;count+=tokens;previous_end=end
+        if end==ids.shape[1]:break
+    if count!=ids.shape[1]-1:raise AssertionError('滑窗目标遗漏或重复。')
+    return {'nll':total/count,'ppl':math.exp(total/count),'scored_tokens':count}
+
+
+def evaluate_wikitext(args):
+    import pyarrow.parquet as pq
+    if args.output.exists():raise FileExistsError('PPL 输出目录已存在。')
+    torch.backends.cuda.matmul.allow_tf32=False;torch.backends.cudnn.allow_tf32=False
+    tokenizer=AutoTokenizer.from_pretrained(args.model_dir,local_files_only=True)
+    if args.model_kind=='dense':
+        model=PhiForCausalLM.from_pretrained(args.model_dir,local_files_only=True,torch_dtype=torch.float32,attn_implementation='eager')
+    else:model=OTO.load_subnet(args.model_dir)
+    model=model.to(args.device).eval();model.config.use_cache=False
+    text='\n\n'.join(pq.read_table(args.wikitext_ppl,columns=['text'])['text'].to_pylist())
+    ids=tokenizer(text,add_special_tokens=False,return_tensors='pt',return_token_type_ids=False)['input_ids']
+    result=sliding_window_nll(model,ids,args.device,model.config.max_position_embeddings,args.ppl_stride)
+    result.update(dataset='wikitext-2-raw-v1',split='test',full_test=True,
+        dataset_sha256=file_sha256(args.wikitext_ppl),stride=args.ppl_stride,
+        join_separator='\\n\\n',add_special_tokens=False,model_dir=str(args.model_dir),dtype='float32')
+    args.output.mkdir(parents=True);write_json(args.output/'ppl.json',result)
+    print(json.dumps(result),flush=True)
 
 
 if __name__=='__main__':main()

@@ -1,0 +1,63 @@
+{
+  "pruning_mode": "joint",
+  "export_format": "safetensors",
+  "seed": 42,
+  "batch_size": 1,
+  "learning_rate": 0.0001,
+  "optimizer_variant": "sgd",
+  "first_momentum": 0.0,
+  "weight_decay": 0.0,
+  "target_group_sparsity": 0.2,
+  "sampling_steps": 10,
+  "max_cycle_period": 10,
+  "adaptive_alpha": true,
+  "alpha_sampling_policy": "ratio",
+  "alpha_pool_ratio": 0.1,
+  "alpha_update_ratio": 0.5,
+  "alpha_align_power_of_two": true,
+  "alpha_eval_batches": 64,
+  "alpha_batch_size": 8,
+  "alpha_seed": 43,
+  "grad_clip_norm": 1.0,
+  "log_every": 10,
+  "equivalence_atol": 0.0002,
+  "equivalence_rtol": 0.0002,
+  "recovery": {
+    "enabled": true,
+    "seed": 44,
+    "steps": 512,
+    "batch_size": 1,
+    "gradient_accumulation_steps": 4,
+    "learning_rate": 0.0001,
+    "weight_decay": 0.01,
+    "warmup_steps": 32,
+    "rank": 8,
+    "lora_alpha": 16,
+    "dropout": 0.05,
+    "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "dense",
+      "fc1",
+      "fc2"
+    ],
+    "eval_every": 128,
+    "log_every": 10,
+    "one_epoch": true,
+    "select_best_checkpoint": true
+  },
+  "paper_budget_from_data": true,
+  "independent_importance": true,
+  "gradient_checkpointing": true,
+  "recovery_stages": [
+    {
+      "name": "c4_general",
+      "data_dir": "../c4_recovery"
+    },
+    {
+      "name": "alpaca_instruction",
+      "data_dir": "../alpaca_recovery"
+    }
+  ]
+}

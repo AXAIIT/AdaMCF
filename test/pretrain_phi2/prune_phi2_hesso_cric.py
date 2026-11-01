@@ -13,6 +13,7 @@ import json
 import logging
 from datetime import datetime, timezone, timedelta
 import math
+import heapq
 import os
 from pathlib import Path
 import random
@@ -58,6 +59,10 @@ class PruningConfig:
     alpha_batch_size: int = 0
     alpha_seed: int = 43
     recovery: dict = field(default_factory=dict)
+    recovery_stages: list = field(default_factory=list)
+    paper_budget_from_data: bool = False
+    independent_importance: bool = False
+    gradient_checkpointing: bool = False
     grad_clip_norm: float = 1.0
     log_every: int = 10
     equivalence_atol: float = 0.0002
@@ -71,6 +76,15 @@ def write_json(path, value):
     temp = path.with_name(path.name + '.tmp')
     temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
     temp.replace(path)
+
+
+def apply_paper_budget(config, main_steps):
+    """一遍主训练分成 10%/10%/余量；CRIC 试探和 α 评估单独计费。"""
+    if main_steps<10:raise ValueError('论文比例配方至少需要 10 个主训练批次。')
+    config.warmup_steps=max(1,round(main_steps*.1))
+    config.hybrid_training_steps=max(1,round(main_steps*.1))
+    config.post_pruning_steps=main_steps-config.warmup_steps-config.hybrid_training_steps
+    config.sampling_steps=10;config.max_cycle_period=10
 
 
 def run_logger(output):
@@ -164,12 +178,40 @@ def train_cric(model, optimizer, train_loader, alpha_loader, config, output, dev
                      + config.sampling_steps * config.max_cycle_period
                      + config.hybrid_training_steps + config.post_pruning_steps + 2)
     iterator = iter(train_loader)
+    probe_iterator = None
+    importance_evaluations=0
+    importance_ids=[]
+    importance_batch=None
+    if config.independent_importance:
+        if not isinstance(alpha_pool,CRICAlphaPool):raise ValueError('独立重要性评分需要样本级 α 池。')
+        scoring_loader=DataLoader(alpha_pool.dataset,batch_size=1,shuffle=True,
+            generator=torch.Generator().manual_seed(config.alpha_seed+1),collate_fn=alpha_pool.collate_fn)
+        scoring_iterator=iter(scoring_loader)
+        def independent_loss():
+            nonlocal scoring_iterator,importance_evaluations,importance_ids,importance_batch
+            if importance_batch is None:
+                try:importance_batch=next(scoring_iterator)
+                except StopIteration:scoring_iterator=iter(scoring_loader);importance_batch=next(scoring_iterator)
+            item=importance_batch  # 同一训练步的评分重算复用同一独立样本。
+            importance_evaluations+=1;importance_ids=list(item.sample_ids)
+            modes=[(module,module.training) for module in model.modules()]
+            try:
+                model.eval()
+                return model(**to_device(item.inputs,device),use_cache=False).loss
+            finally:
+                for module,mode in modes:module.training=mode
+        optimizer.importance_loss_closure=independent_loss
     started = time.perf_counter()
     previous_phase = None
     with (output / 'training_trace.jsonl').open('w', encoding='utf-8', buffering=1) as trace:
         for _ in range(maximum_steps):
+            importance_batch=None
             try:
-                cpu_batch = next(iterator)
+                if config.paper_budget_from_data and optimizer.num_steps>=optimizer.start_cric_step-1 and not optimizer.is_cric_terminated:
+                    if probe_iterator is None:probe_iterator=iter(train_loader)
+                    try:cpu_batch=next(probe_iterator)
+                    except StopIteration:probe_iterator=iter(train_loader);cpu_batch=next(probe_iterator)
+                else:cpu_batch = next(iterator)
             except StopIteration:
                 iterator = iter(train_loader)
                 cpu_batch = next(iterator)
@@ -209,6 +251,8 @@ def train_cric(model, optimizer, train_loader, alpha_loader, config, output, dev
                       'alpha_skip_reason':optimizer.alpha_scheduler.last_skip_reason if alpha_attempted and not updated else None,
                       'alpha_gradient':stats.get('alpha_gradient') if updated else None,
                       'alpha_delta_l1':stats.get('alpha_delta_l1') if updated else None,
+                      'importance_evaluations':importance_evaluations,
+                      'importance_row_ids':importance_ids,
                       'learning_rate':optimizer.param_groups[0]['lr'],
                       'pruned_logical_groups':sum(len(g.get('pruned_idxes',[])) for g in optimizer.param_groups if g['is_prunable']),
                       'elapsed_seconds': time.perf_counter() - started}
@@ -287,11 +331,19 @@ def run(args):
                                     collate_fn=partial(collate_alpha_examples,pad_token_id=manifest['pad_token_id']) if split=='alpha' else collate,
                                     num_workers=0)
     tokenizer = AutoTokenizer.from_pretrained(args.model_dir, local_files_only=True)
+    if config.paper_budget_from_data:
+        budget=len(loaders['train'])
+        apply_paper_budget(config,budget)
+        write_json(args.output/'paper_budget.json',{'reference_main_optimizer_steps':budget,
+            'warmup_steps':config.warmup_steps,'hybrid_training_steps':config.hybrid_training_steps,
+            'post_pruning_steps':config.post_pruning_steps,'sampling_steps':10,
+            'cric_probes_use_separate_iterator':True,'cric_and_alpha_overhead_excluded_from_reference_budget':True})
     tokenizer.pad_token = tokenizer.eos_token
     model = PhiForCausalLM.from_pretrained(
         args.model_dir, local_files_only=True, torch_dtype=torch.float32,
         attn_implementation='eager').to(device)
     model.config.use_cache = False
+    if config.gradient_checkpointing:model.gradient_checkpointing_enable()
     model.config.pad_token_id = tokenizer.pad_token_id
     log_stage(args.output,'2/6 模型','加载 FP32 原生模型，剪枝阶段不附加 LoRA。',
               parameters=parameter_count(model),trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
@@ -337,7 +389,7 @@ def run(args):
                       'baseline': baseline, **memory_stats(device)})
     if args.profile_only:
         # 用冻结训练池最长样本探测峰值，避免只测到第一个短样本。
-        worst=sorted(loaders['train'].dataset.rows,key=lambda row:len(row['input_ids']),reverse=True)[:config.batch_size]
+        worst=heapq.nlargest(config.batch_size,loaders['train'].dataset.rows,key=lambda row:len(row['input_ids']))
         batch = to_device(collate(worst), device)
         model.train()
         model(**batch, use_cache=False).loss.backward()
@@ -345,7 +397,7 @@ def run(args):
         optimizer.compute_importance_scores()
         if config.adaptive_alpha:
             alpha_size=config.alpha_batch_size or config.batch_size
-            alpha_worst=sorted(loaders['alpha'].dataset.rows,key=lambda row:len(row['input_ids']),reverse=True)[:alpha_size]
+            alpha_worst=heapq.nlargest(alpha_size,loaders['alpha'].dataset.rows,key=lambda row:len(row['input_ids']))
             model.eval()
             with torch.no_grad():model(**to_device(collate(alpha_worst),device),use_cache=False)
         profile = {'state': 'profile_only', 'pruning_performed': False,
@@ -644,7 +696,7 @@ def verify(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', type=Path, default=HERE / 'phi2_two_stage_smoke_config.json')
+    parser.add_argument('--config', type=Path, default=HERE / 'phi2_c4_alpaca_config.json')
     parser.add_argument('--model-dir', type=Path, default=HERE / 'models/phi-2')
     parser.add_argument('--data-dir', type=Path, help='训练模式必填；仅导出时不需要。')
     parser.add_argument('--output', type=Path, required=True)

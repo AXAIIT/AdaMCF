@@ -37,6 +37,7 @@ from prune_phi2_hesso_cric import (
     run as run_cric_pruning,
     validate_pruning_config,
     write_json,
+    apply_paper_budget,
 )
 from finetune_phi2_lora import (
     RecoveryConfig,
@@ -47,11 +48,11 @@ from finetune_phi2_lora import (
 
 # 超参数只有一个来源：JSON 中顶层为剪枝参数，recovery 为 LoRA 参数。
 # 常改项：target_group_sparsity / hybrid_training_steps / recovery.steps。
-DEFAULT_CONFIG = HERE / 'phi2_seven_task_config.json'
+DEFAULT_CONFIG = HERE / 'phi2_c4_alpaca_config.json'
 DEFAULT_MODEL = HERE / 'models/phi-2'
 DEFAULT_DATA = Path(
     '/adminGroup/datasets_source203/llm_pruning/processed/'
-    'phi2_seven_task_train_s42_v1'
+    'phi2_c4_alpaca_20261101/tokenized/pruning'
 )
 SHANGHAI = timezone(timedelta(hours=8))
 
@@ -60,6 +61,15 @@ SHANGHAI = timezone(timedelta(hours=8))
 def load_configuration(args):
     """先验证两阶段配置；不静默启用被用户关闭的 LoRA，不修改原 JSON。"""
     pruning = PruningConfig(**json.loads(args.config.read_text(encoding='utf-8')))
+    if pruning.recovery_stages:
+        if [stage['name'] for stage in pruning.recovery_stages]!=['c4_general','alpaca_instruction']:
+            raise ValueError('恢复顺序必须为 C4 通用恢复、Alpaca 指令恢复。')
+        for stage,purpose in zip(pruning.recovery_stages,('c4_recovery','alpaca_recovery')):
+            path=(args.data_dir/stage['data_dir']).resolve()/'manifest.json'
+            if json.loads(path.read_text())['purpose']!=purpose:raise ValueError('恢复数据角色错误。')
+    if pruning.paper_budget_from_data:
+        manifest=load_manifest(args.data_dir)
+        apply_paper_budget(pruning,(manifest['splits']['train']['rows']+pruning.batch_size-1)//pruning.batch_size)
     if args.export_format is not None:
         pruning.export_format = args.export_format
     recovery = RecoveryConfig(**pruning.recovery)
@@ -136,6 +146,19 @@ def finetune_model(args, config, recovery, pruning, output):
     """从磁盘重新加载异构结构；只训练 A/B，使用独立 AdamW 和调度器。"""
     # 不把旧 model/optimizer 传给微调。run_recovery 内部通过 OTO.load_subnet
     # 重建每层实际形状、冻结基座、附加 LoRA，并检查基座逐参数摘要不变。
+    if config.recovery_stages:
+        base=Path(pruning['compressed_package']);results=[]
+        for stage in config.recovery_stages:
+            name=stage['name']
+            if name not in ('c4_general','alpaca_instruction'):raise ValueError('未知恢复阶段。')
+            settings=asdict(recovery);settings.update(stage.get('config',{}))
+            data=(args.data_dir/stage['data_dir']).resolve()
+            # 每段从上一段已合并、独立重载验收的模型开始，新建仅 A/B 的优化器。
+            result=run_recovery(base,data,output/name,RecoveryConfig(**settings),args.device,
+                config.export_format if stage is config.recovery_stages[-1] else 'safetensors')
+            result['stage_name']=name;results.append(result);base=Path(result['recovered_package'])
+        final=dict(results[-1]);final['stages_results']=results
+        return final
     return run_recovery(
         base_dir=Path(pruning['compressed_package']),
         data_dir=args.data_dir,
@@ -158,6 +181,17 @@ def summarize_experiment(args, pruning, recovery, elapsed_seconds, logger):
         'full_benchmark_evaluated': False,
         'elapsed_seconds': elapsed_seconds,
     }
+    if recovery.get('stages_results'):
+        lines=['# C4 剪枝与 C4→Alpaca 恢复','',
+            '|阶段|内部验证 NLL 前|内部验证 NLL 后|选择的训练步|', '|---|---:|---:|---:|']
+        for stage in recovery['stages_results']:
+            lines.append(f"|{stage['stage_name']}|{stage['internal_eval_before']['response_nll']:.6f}|{stage['internal_eval_after']['response_nll']:.6f}|{stage.get('selected_checkpoint_step')}|")
+        lines+=['','C4 与 Alpaca 的验证目标不同，不跨行比较绝对 NLL。',
+                f"最终模型：{recovery['recovered_package']}"]
+        (args.output/'summary.md').write_text('\n'.join(lines),encoding='utf-8')
+        write_json(args.output/'workflow_result.json',result)
+        logger.info('三个训练阶段完成，分别保存剪后、C4 恢复后、Alpaca 恢复后模型。')
+        return result
     metrics = [
         ('剪枝前', pruning['baseline_eval']['response_nll']),
         ('物理压缩前稀疏模型', pruning['sparse_eval']['response_nll']),
@@ -302,9 +336,11 @@ def run_benchmark_experiment(args):
         raise ValueError('--benchmarks 需要 --source-commit 记录已提交的40位源码 SHA。')
     if args.output.exists():raise FileExistsError('实验输出已存在，拒绝覆盖。')
     manifest=load_manifest(args.data_dir)
-    if manifest.get('alpaca_used') is not False:raise ValueError('本实验要求七任务 train 数据，不接受 Alpaca。')
+    corpus=manifest.get('source')=='c4_then_alpaca'
+    if corpus and manifest.get('purpose')!='pruning':raise ValueError('剪枝入口必须使用 pruning manifest。')
+    if not corpus and manifest.get('alpaca_used') is not False:raise ValueError('历史七任务实验不接受其他训练来源。')
     expected={'boolq','piqa','hellaswag','winogrande','arc_easy','arc_challenge','openbookqa'}
-    if set(manifest['source_files'])!=expected:raise ValueError('数据必须来自规定七项官方 train。')
+    if not corpus and set(manifest['source_files'])!=expected:raise ValueError('数据必须来自规定七项官方 train。')
     config=json.loads(args.config.read_text(encoding='utf-8'))
     if getattr(args,'export_format',None) is not None:
         config['export_format']=args.export_format
@@ -321,7 +357,7 @@ def run_benchmark_experiment(args):
     inputs={'source_commit':args.source_commit,'data_dir':str(args.data_dir),'config':config,
             'data_manifest_sha256':file_sha256(args.data_dir/'manifest.json'),'config_sha256':file_sha256(args.config),
             'code_sha256':{p.name:file_sha256(p) for p in sorted(HERE.glob('*.py'))},
-            'physical_gpu':args.physical_gpu,'alpaca_used':False,'original_optimizer_used':False,
+            'physical_gpu':args.physical_gpu,'alpaca_used':corpus,'original_optimizer_used':False,
             'pruning_python':args.pruning_python,'evaluation_python':args.evaluation_python}
     write_json(args.output/'experiment_inputs.json',inputs)
     env=dict(os.environ,HF_HUB_OFFLINE='1',HF_DATASETS_OFFLINE='1',TRANSFORMERS_OFFLINE='1',
@@ -362,19 +398,35 @@ def run_benchmark_experiment(args):
                           '--output',str(args.output/'training')]
         execute('training',training_command)
         training=args.output/'training'
-        for stage,model in [('evaluation_pruned',training/'stage1_pruning/compressed_model'),
-                            ('evaluation_recovered',training/'stage2_finetuning/recovered_model')]:
+        models=[('evaluation_pruned',training/'stage1_pruning/compressed_model'),
+                ('evaluation_recovered',training/'stage2_finetuning/recovered_model')]
+        if corpus:
+            models=[('evaluation_dense',args.model_dir),models[0],
+                ('evaluation_c4',training/'stage2_finetuning/c4_general/recovered_model'),
+                ('evaluation_recovered',training/'stage2_finetuning/alpaca_instruction/recovered_model')]
+        for stage,model in models:
             execute(stage,[args.evaluation_python,'-u',str(HERE/'evaluate_phi2_benchmarks.py'),
-                    '--model-dir',str(model),'--output',str(args.output/stage),'--device','cuda:0'])
+                    '--model-dir',str(model),'--model-kind','dense' if stage=='evaluation_dense' else 'compressed',
+                    '--output',str(args.output/stage),'--device','cuda:0'])
+            if corpus:
+                execute(stage+'_ppl',[args.evaluation_python,'-u',str(HERE/'evaluate_phi2_benchmarks.py'),
+                    '--model-dir',str(model),'--model-kind','dense' if stage=='evaluation_dense' else 'compressed',
+                    '--output',str(args.output/(stage+'_ppl')),'--device','cuda:0','--wikitext-ppl',
+                    '/adminGroup/datasets_source203/llm_pruning/wikitext2/wikitext-2-raw-v1/test-00000-of-00001.parquet'])
         pruning=json.loads((training/'stage1_pruning/pruning_result.json').read_text())
         results={stage:json.loads((args.output/stage/'summary.json').read_text())
-                 for stage in ('evaluation_pruned','evaluation_recovered')}
+                 for stage,_ in models}
         if not all(item['full_seven_task_evaluation'] for item in results.values()):raise AssertionError('七任务评测不完整。')
-        summary={'state':'completed','source_commit':args.source_commit,'alpaca_used':False,
+        summary={'state':'completed','source_commit':args.source_commit,'alpaca_used':corpus,
                  'method':'adamcf_hesso_cric_with_post_pruning_lora','target_logical_group_sparsity':config['target_group_sparsity'],
                  'actual_parameter_reduction_ratio':pruning['parameter_reduction_ratio'],'evaluations':results,
                  'paper_baseline_is_reference_only':True,'author_exact_recipe_reproduced':False}
         write_json(args.output/'experiment_summary.json',summary)
+        if corpus:
+            summary['ppl']={stage:json.loads((args.output/(stage+'_ppl')/'ppl.json').read_text()) for stage,_ in models}
+            write_json(args.output/'experiment_summary.json',summary)
+            write_json(args.output/'controller_status.json',{'state':'completed','summary':str(args.output/'experiment_summary.json')})
+            return summary
         paper=results['evaluation_recovered']['paper_reference'];names=paper['task_order']
         lines=['# Phi-2 七任务实验结果','',f'源码：{args.source_commit}',
                f"实际参数减少比例：{pruning['parameter_reduction_ratio']:.4%}；目标逻辑组稀疏率：{config['target_group_sparsity']:.2%}。",

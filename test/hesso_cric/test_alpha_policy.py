@@ -135,6 +135,20 @@ class SharedAlphaTests(unittest.TestCase):
 
 
 class CRICRatioTests(unittest.TestCase):
+    def test_independent_scoring_restores_training_gradients_and_parameters(self):
+        from test_adamcf_cric import network,batch
+        model,opt=network(variant='adamw');x,y=batch()
+        nn.CrossEntropyLoss()(model(x),y).backward();opt.preview_grad_variant()
+        gradients=[p.grad for p in model.parameters()];weights=copy.deepcopy(model.state_dict())
+        variants=[dict(group['grad_variant']) for group in opt.param_groups]
+        opt.importance_loss_closure=lambda:nn.CrossEntropyLoss()(model(x*.1),1-y)
+        opt.compute_importance_scores()
+        self.assertFalse(opt.first_moment_grads)
+        for p,g in zip(model.parameters(),gradients):self.assertIs(p.grad,g)
+        for group,saved in zip(opt.param_groups,variants):
+            for name,value in saved.items():self.assertTrue(torch.equal(group['grad_variant'][name],value))
+        for name,value in model.state_dict().items():self.assertTrue(torch.equal(value,weights[name]))
+
     @staticmethod
     def dataset(size):
         return [(torch.full((4,),float(i)/100), torch.tensor(float(i)/100)) for i in range(size)]

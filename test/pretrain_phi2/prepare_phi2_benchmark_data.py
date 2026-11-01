@@ -87,6 +87,159 @@ def prepare(args):
     print(json.dumps({'output':str(args.output),'counts':{k:len(v) for k,v in rows.items()},'alpaca_used':False}),flush=True)
 
 
+
+_CORPUS_TOKENIZER=None
+def _encode_corpus_batch(payload):
+    global _CORPUS_TOKENIZER
+    model_dir,rows=payload
+    if _CORPUS_TOKENIZER is None:
+        _CORPUS_TOKENIZER=AutoTokenizer.from_pretrained(model_dir,local_files_only=True,use_fast=True)
+        _CORPUS_TOKENIZER.model_max_length=10**30
+    return [(key,ids+[_CORPUS_TOKENIZER.eos_token_id]) for (key,_),ids in
+            zip(rows,_CORPUS_TOKENIZER([text for _,text in rows],add_special_tokens=False)['input_ids'])]
+
+
+def prepare_corpus(args):
+    """C4/Alpaca 新配方：只读取已经完成全源审计的独立角色。
+
+    C4 训练参考 Transformers run_clm 的串接/定长切段；文档间添加真实 EOS。
+    Alpaca 使用 Stanford 模板，联合编码并按 offsets 屏蔽提示，不截断回答。
+    """
+    import sqlite3
+    import shutil
+    import math
+    root = args.corpus_root
+    audit = json.loads((root/'source_audit.json').read_text(encoding='utf-8'))
+    if audit['state'] != 'completed':raise ValueError('全源审计尚未完成。')
+    if args.output.exists():raise FileExistsError('预处理输出已存在。')
+    args.output.mkdir(parents=True)
+    tokenizer=AutoTokenizer.from_pretrained(args.model_dir,local_files_only=True,use_fast=True)
+    tokenizer.model_max_length=10**30
+    model_config=json.loads((args.model_dir/'config.json').read_text())
+    if not 2 <= args.max_length <= model_config['max_position_embeddings']:
+        raise ValueError('长度超过模型上下文。')
+    db=sqlite3.connect(f'file:{root / "dedup.sqlite"}?mode=ro',uri=True)
+    stats={};splits={}
+    def save(role,iterator):
+        path=args.output/(role+'.jsonl');ids=[];tokens=0;longest=0
+        with path.open('w',encoding='utf-8') as stream:
+            for row in iterator:
+                stream.write(json.dumps(row,ensure_ascii=False)+'\n');ids.append(row['row_id'])
+                if len(ids)%4096==0:print(json.dumps({'role':role,'written_rows':len(ids)}),flush=True)
+                tokens+=sum(t!=-100 for t in row['labels'][1:]);longest=max(longest,len(row['input_ids']))
+        splits[role]={'file':'../'+path.name,'rows':len(ids),'row_ids':ids,'supervised_tokens':tokens,
+            'max_actual_length':longest,'sha256':file_sha256(path)}
+        print(json.dumps({'role':role,'rows':len(ids),'supervised_tokens':tokens}),flush=True)
+    def c4_rows(role,limit=None):
+        # alpha/eval 按稳定文档 SHA 取有限子集；长文随机窗口，短文保留全部。
+        candidates=db.execute('select hash,path,line from docs where role=? order by hash', (role,))
+        if limit is not None:candidates=list(candidates.fetchmany(limit))
+        by_path={}
+        for key,path,line in candidates:by_path.setdefault(path,{})[line]=key
+        buffer=[];index=0;raw_tokens=0
+        rng=random.Random(args.seed+sum(map(ord,role)))
+        def document_batches():
+            batch=[]
+            for path,selected in sorted(by_path.items()):
+                if file_sha256(path)!=audit['sources'][path]['sha256']:raise ValueError('原始源文件摘要变化。')
+                with open(path,encoding='utf-8') as stream:
+                    for line,text in enumerate(stream,1):
+                        if line not in selected:continue
+                        batch.append((selected[line],json.loads(text)['text']))
+                        if len(batch)==128:yield (str(args.model_dir),batch);batch=[]
+            if batch:yield (str(args.model_dir),batch)
+        def encoded_batches():
+            if getattr(args,'corpus_workers',1)==1:
+                for payload in document_batches():yield _encode_corpus_batch(payload)
+            else:
+                from concurrent.futures import ProcessPoolExecutor
+                from collections import deque
+                queue=deque()
+                with ProcessPoolExecutor(max_workers=args.corpus_workers) as executor:
+                    for payload in document_batches():
+                        queue.append(executor.submit(_encode_corpus_batch,payload))
+                        if len(queue)>=args.corpus_workers*2:yield queue.popleft().result()
+                    while queue:yield queue.popleft().result()
+        for batch in encoded_batches():
+            for key,ids in batch:
+                raw_tokens+=len(ids)
+                if limit is not None:
+                    start=rng.randrange(max(1,len(ids)-args.max_length+1));chunk=ids[start:start+args.max_length]
+                    if len(chunk)<2:continue
+                    yield {'row_id':f'{role}:{key}','task':'c4','input_ids':chunk,'labels':chunk.copy(),'document_sha256':key}
+                else:
+                    buffer.extend(ids)
+                    while len(buffer)>=args.max_length:
+                        chunk=buffer[:args.max_length];del buffer[:args.max_length]
+                        yield {'row_id':f'{role}:block:{index}','task':'c4','input_ids':chunk,'labels':chunk.copy()}
+                        index+=1
+        tail=len(buffer)
+        # 不丢弃训练尾部；动态 padding 在 collate 内按长度构造 mask。
+        if limit is None and tail>=2:
+            yield {'row_id':f'{role}:block:{index}','task':'c4','input_ids':buffer,'labels':buffer.copy()}
+        stats[role]={'tokenized_tokens':raw_tokens,'final_tail_tokens':tail,'documents':sum(map(len,by_path.values()))}
+    for role,limit in [('validation',args.corpus_eval_samples),('alpha',args.corpus_alpha_samples),
+                       ('pruning',None),('recovery',None)]:save(role,c4_rows(role,limit))
+    import re
+    import pyarrow.parquet as pq
+    def words(text):return re.findall(r'\w+',text.casefold())
+    protected=set()
+    source_files=[Path(item['local_file']) for item in json.loads(args.protocol.read_text())['tasks']]
+    source_files.append(Path('/adminGroup/datasets_source203/llm_pruning/wikitext2/wikitext-2-raw-v1/test-00000-of-00001.parquet'))
+    for path in source_files:
+        for row in pq.read_table(path).to_pylist():
+            for key in ('question','passage','goal','ctx','sentence','fact1','text'):
+                if isinstance(row.get(key),str):
+                    tokens=words(row[key]);protected.update(tuple(tokens[i:i+13]) for i in range(len(tokens)-12))
+    alpaca=args.alpaca_source
+    raw=json.loads(alpaca.read_text(encoding='utf-8'));seen=set();alpaca_rows={'alpaca_train':[],'alpaca_eval':[]}
+    rejected=Counter()
+    for i,row in enumerate(raw):
+        if not row['output'].strip():rejected['empty_response']+=1;continue
+        context=' '.join((row['instruction']+'\n'+row.get('input','')).casefold().split())
+        complete=' '.join((context+'\n'+row['output']).casefold().split())
+        digest=hashlib.sha256(complete.encode()).hexdigest()
+        if digest in seen:rejected['duplicate']+=1;continue
+        seen.add(digest)
+        # 与所有 C4 角色进行精确规范化内容去重；语义近重复不作已解决声明。
+        if db.execute('select 1 from docs where hash=?',(digest,)).fetchone():
+            rejected['c4_overlap']+=1;continue
+        tokens=words(row['instruction']+' '+row.get('input','')+' '+row['output'])
+        if any(tuple(tokens[j:j+13]) in protected for j in range(len(tokens)-12)):
+            rejected['potential_eval_overlap']+=1;continue
+        preamble=('Below is an instruction that describes a task, paired with an input that provides further context. '
+                  'Write a response that appropriately completes the request.\n\n') if row.get('input','').strip() else (
+                  'Below is an instruction that describes a task. Write a response that appropriately completes the request.\n\n')
+        prompt=preamble+'### Instruction:\n'+row['instruction']+'\n\n'
+        if row.get('input','').strip():prompt+='### Input:\n'+row['input']+'\n\n'
+        prompt+='### Response:'
+        encoded=tokenizer(prompt+row['output'],add_special_tokens=False,return_offsets_mapping=True)
+        ids=encoded['input_ids']+[tokenizer.eos_token_id]
+        if len(ids)>args.max_length:rejected['overlength_no_truncation']+=1;continue
+        labels=[token if offset[0]>=len(prompt) else -100 for token,offset in zip(encoded['input_ids'],encoded['offset_mapping'])]+[tokenizer.eos_token_id]
+        if sum(x!=-100 for x in labels[1:])<2:rejected['no_answer_tokens']+=1;continue
+        group=hashlib.sha256(context.encode()).hexdigest()
+        role='alpaca_eval' if int(group[:16],16)/16**16 < args.alpaca_eval_fraction else 'alpaca_train'
+        alpaca_rows[role].append({'row_id':f'alpaca:{i}','task':'alpaca','input_ids':ids,'labels':labels,'instruction_group_sha256':group})
+    for role,rows in alpaca_rows.items():save(role,rows)
+    save('empty',[])
+    shared={'format_version':1,'model_dir':str(args.model_dir),'seed':args.seed,'max_length':args.max_length,
+        'pad_token_id':tokenizer.eos_token_id,'source':'c4_then_alpaca','alpaca_used':True,
+        'tokenizer_files':{p.name:file_sha256(p) for p in args.model_dir.iterdir() if p.suffix in ('.json','.txt')},
+        'preprocessor_sha256':file_sha256(__file__),'source_audit_sha256':file_sha256(root/'source_audit.json')}
+    for name,train,alpha,ev in [('pruning','pruning','alpha','validation'),
+                              ('c4_recovery','recovery','empty','validation'),
+                              ('alpaca_recovery','alpaca_train','empty','alpaca_eval')]:
+        dest=args.output/name;dest.mkdir()
+        manifest=dict(shared,purpose=name,loss_on='response_and_eos' if name=='alpaca_recovery' else 'all_real_tokens',
+                      splits={'train':splits[train],'alpha':splits[alpha],'eval':splits[ev]})
+        (dest/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2))
+    stats['alpaca']={'source_sha256':file_sha256(alpaca),'raw_rows':len(raw),'rejected':dict(rejected),
+        'validation_fraction':args.alpaca_eval_fraction,'split_group':'normalized instruction+input'}
+    (args.output/'preprocessing_report.json').write_text(json.dumps(stats,indent=2))
+    db.close()
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output',type=Path,required=True)
@@ -95,7 +248,15 @@ def main():
     p.add_argument('--max-length',type=int,default=2048);p.add_argument('--seed',type=int,default=42)
     p.add_argument('--train-per-task',type=int,default=768)
     p.add_argument('--alpha-per-task',type=int,default=64);p.add_argument('--eval-per-task',type=int,default=64)
-    prepare(p.parse_args())
+    p.add_argument('--corpus-workers',type=int,default=8)
+    p.add_argument('--corpus-root',type=Path,help='已完成 source_audit.json 的 C4/Alpaca 新配方目录')
+    p.add_argument('--alpaca-source',type=Path,default=Path('/adminGroup/datasets_source203/llm_pruning/alpaca/alpaca_data.json'))
+    p.add_argument('--corpus-alpha-samples',type=int,default=256)
+    p.add_argument('--corpus-eval-samples',type=int,default=256)
+    p.add_argument('--alpaca-eval-fraction',type=float,default=.05)
+    args=p.parse_args()
+    if args.corpus_root:prepare_corpus(args)
+    else:prepare(args)
 
 
 if __name__=='__main__':main()
