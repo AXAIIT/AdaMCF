@@ -51,6 +51,67 @@ def selection_checks():
     print("selection: 1003 cases passed", flush=True)
 
 
+def boundary_check():
+    """Exercise an actual decision change and a rejected stale commit."""
+    from only_train_once.optimizer.hesso import HESSO
+    from only_train_once.optimizer.alpha_scheduler import LossGuidedAlphaScheduler
+    from only_train_once.transform import TensorTransform
+
+    class Fixture(HESSO):
+        def compute_grad_variant(self):
+            pass
+
+        def compute_importance_scores(self):
+            self._reaggregate_overall_from_alpha(self.alpha_scheduler.alpha)
+
+    class Linear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.tensor([2., 1., 3.]))
+
+        def forward(self, x):
+            return x @ self.w
+
+    model = Linear()
+    b = Fixture.__new__(Fixture)
+    b._alpha_keys = list("ABCDE")
+    b.importance_score_criteria = dict.fromkeys(b._alpha_keys, .2)
+    b.device = "cpu"
+    b.num_steps = b.curr_pruning_period = b.start_pruning_step = 0
+    b.pruning_periods = b.group_divisible = b.target_num_redundant_groups = 1
+    b.active_num_redundant_groups = [1]
+    b.pruned_group_idxes = []
+    scores = torch.tensor([[.1,.3,.9],[.3,.1,.9]]+[[.2,.2,.9]]*3)
+    group = dict(global_start_idx=0,num_groups=3,params=[model.w],p_names=['w'],
+                 p_transform=[TensorTransform.BASIC],is_prunable=True,is_auxiliary=False,
+                 auxiliary_ngs=[],pruned_idxes=[],active_redundant_idxes=[],
+                 importance_scores={},_raw_scores=dict(zip(b._alpha_keys,scores)))
+    b.param_groups = [group]
+    sch = LossGuidedAlphaScheduler(b._alpha_keys,device="cpu",
+                                  cfg=dict(diagnostic_dir=str(out/"boundary"),eval_drop_ratio=0.))
+    b.alpha_scheduler = sch
+    sch.attach_backend(b)
+    before = b.selection_plan(sch.alpha)
+    sch.update(model,torch.nn.MSELoss(),torch.ones(1,3),torch.tensor([6.]))
+    after = b.selection_plan(sch.alpha)
+    assert before.selected == [0] and after.selected == [1]
+    b.num_steps += 1
+    saved = b.global_scores
+    b.global_scores = [torch.tensor([0.,1.,2.])]
+    try:
+        b.identify_redundant_groups()
+    except RuntimeError as exc:
+        assert 'plans differ' in str(exc)
+    else:
+        raise AssertionError("Stale decision accepted")
+    assert not b.pruned_group_idxes and not group['active_redundant_idxes']
+    b.global_scores = saved
+    b.identify_redundant_groups()
+    assert b.pruned_group_idxes == group['active_redundant_idxes'] == [1]
+    return dict(before=before.selected,after=after.selected,committed=b.pruned_group_idxes,
+                stale_rejected=True)
+
+
 def verify_state(model, scheduler, batches, loss):
     backend = scheduler.backend
     plans = []
@@ -175,7 +236,7 @@ if __name__=='__main__':
             (.5071,.4867,.4408),(.2675,.2565,.2761))]))
     x=torch.stack([data[i][0] for i in range(8)])
     y=torch.tensor(data.targets[:8])
-    report=dict(version=os.environ['REV'],torch=torch.__version__,python=sys.version,
+    report=dict(boundary=boundary_check(),version=os.environ['REV'],torch=torch.__version__,python=sys.version,
                 source=only_train_once.__file__,device='cpu',seed=42,
                 checkpoint=hashlib.sha256(ckpt.read_bytes()).hexdigest(),
                 train_ids=list(range(4)),probe_ids=[[4,5],[6,7]],selection_cases=1003,

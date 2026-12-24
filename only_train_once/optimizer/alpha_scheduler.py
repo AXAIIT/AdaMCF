@@ -144,19 +144,20 @@ class LossGuidedAlphaScheduler:
         folder = Path(self.cfg.diagnostic_dir)
         folder.mkdir(parents=True, exist_ok=True)
         row = dict(event=event, period=int(self.backend.curr_pruning_period),
-                   step=int(self.backend.num_steps) + int(event != 'commit'), **fields)
+                   step=int(self.backend.num_steps) + int(event not in ('commit', 'rejected')), **fields)
         with (folder / 'zo.jsonl').open('a', encoding='utf8') as f:
             f.write(json.dumps(row, allow_nan=False) + '\n')
 
     def check_commit(self, plan):
         expected = getattr(self, '_expected', None)
-        self._expected = None
         match = None if expected is None else expected == (
             self.backend.curr_pruning_period, plan.selected)
+        if match is False:
+            self._record('rejected', selected=plan.selected, expected=expected[1], match=False)
+            raise RuntimeError("Virtual and production pruning plans differ")
         self._record('commit', selected=plan.selected, raw=plan.raw,
                      shortfall=plan.shortfall, quota=plan.quota, match=match)
-        if match is False:
-            raise RuntimeError("Virtual and production pruning plans differ")
+        self._expected = None
 
     @torch.no_grad()
     def _evaluate(self, model, criterion, batches, plan, ratio):
