@@ -21,7 +21,8 @@ class Plan:
 
 def select(scores, groups, used, quota, divisible):
     """Rank unused IDs by (score, ID). Trim each layer's worst proposals
-    until retention constraints hold. Never silently reallocate a deficit.
+    until retention constraints hold. With unit divisibility reserve the
+    highest ranked survivor per layer before allocating the quota.
     """
     scores = np.asarray(scores)
     quota, divisible = int(quota), int(divisible)
@@ -36,12 +37,25 @@ def select(scores, groups, used, quota, divisible):
     ids = np.flatnonzero(free)
     order = ids[np.lexsort((ids, scores[ids]))]
     raw = order[:quota].tolist()
+    # Prevent singleton survivors from consuming the same quota indefinitely.
+    # Keep raw for audit and rank the eligible sequence by exactly the same key.
+    if divisible == 1:
+        eligible = free.copy()
+        for group in groups:
+            start = int(group['global_start_idx'])
+            end = start + int(group['num_groups'])
+            members = np.flatnonzero(free[start:end]) + start
+            if len(members):
+                # Last maximum wins the retention tie (low IDs are removed first).
+                rev = members[::-1]
+                eligible[rev[np.argmax(scores[rev])]] = False
+        order = order[eligible[order]]
     gap = None
     if 0 < quota < len(order):
         gap = float(scores[order[quota]] - scores[order[quota-1]]) / max(
-            1e-8, float(scores[ids].std(dtype=np.float64, ddof=1)))
+            1e-8, float(scores[order].std(dtype=np.float64, ddof=1)))
     rank = np.full(len(scores), len(scores), dtype=np.int64)
-    rank[order[:quota]] = np.arange(len(raw))
+    rank[order[:quota]] = np.arange(len(order[:quota]))
     local, accepted = {}, set()
     cursor = 0
     for group in groups:
@@ -63,4 +77,4 @@ def select(scores, groups, used, quota, divisible):
             accepted.update((chosen + start).tolist())
     if cursor != len(scores):
         raise ValueError("Score and group counts differ")
-    return Plan(quota, raw, [i for i in raw if i in accepted], local, gap, len(ids))
+    return Plan(quota, raw, [i for i in order[:quota].tolist() if i in accepted], local, gap, len(ids))

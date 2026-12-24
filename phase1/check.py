@@ -38,6 +38,20 @@ def selection_checks():
         p = select(scores, groups, used, k, d)
         free = sorted(set(range(n))-set(used), key=lambda i:(scores[i],i))
         assert p.raw == free[:k]
+        if d==1:
+            owner = np.repeat(np.arange(len(groups)),sizes)
+            slots = np.bincount(owner[free],minlength=len(groups))
+            chosen = []
+            for i in free:
+                if len(chosen)==k:
+                    break
+                if slots[owner[i]]>1:
+                    slots[owner[i]]-=1
+                    chosen.append(i)
+            assert p.selected==chosen
+            assert len(chosen)==min(k,sum(max(0,len(set(range(g['global_start_idx'],
+                    g['global_start_idx']+g['num_groups']))-set(used))-1) for g in groups))
+            continue
         expected = []
         for g in groups:
             start = g['global_start_idx']
@@ -201,6 +215,14 @@ def run(rho, div, model_state, x, y, stress=False):
             free=sorted(set(range(len(score)))-used,key=lambda j:(score[j],j))
             raw=free[:opt.active_num_redundant_groups[r['period']]]
             assert raw==r['raw']
+            if div==1:
+                pool = set(free)
+                for layer in layout:
+                    active = [j for j in free if layer['start']<=j<layer['start']+layer['size']]
+                    if active:
+                        pool.remove(active[-1])
+                assert [j for j in free if j in pool][:len(raw)]==r['selected']
+                continue
             picked=set()
             for layer in layout:
                 group=set(range(layer['start'],layer['start']+layer['size']))-used

@@ -190,6 +190,8 @@ def train():
     assert len(commits)==periods and all(r['match'] for r in commits)
     assert len(set(opt.pruned_group_idxes))==len(opt.pruned_group_idxes)
     assert sum(r['shortfall'] for r in commits)+len(opt.pruned_group_idxes)==sum(meta['quotas'])
+    if len(opt.pruned_group_idxes)!=sum(meta['quotas']):
+        raise AssertionError('incomplete unit-divisibility budget')
     masked=evaluate(model,test)
     model.eval()
     oto.construct_subnet(out_dir=str(Path('export').resolve()))
