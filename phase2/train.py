@@ -93,6 +93,7 @@ def size(model):
 
 def recovery(model,opt,steps,branches,held,p):
     measured = {}
+    start_step = opt.num_steps
     for name,(a,ids) in branches.items():
         key = tuple(sorted(ids))
         if key not in measured:
@@ -104,6 +105,7 @@ def recovery(model,opt,steps,branches,held,p):
                     criterion(alt(x),y).backward()
                     b.step()
                 measured[key] = evaluate(alt,held)
+                assert opt.num_steps == start_step and b.num_steps == start_step+len(steps)
                 del alt,b
         log('recovery.jsonl',period=p,method=name,selected=ids,**measured[key])
     return measured

@@ -84,6 +84,8 @@ def fork(model, opt, alpha, selected):
             b.grad = a.grad.detach().clone()
     branch = type(opt).__new__(type(opt))
     branch.__dict__ = opt.__dict__.copy()
+    # LRScheduler installs an instance-level step wrapper bound to the source optimizer.
+    branch.__dict__.pop('step',None)
     for name in ('param_groups','auxiliary_param_groups','first_moment_grads',
                  'second_moment_grads','pruned_group_idxes','importance_score_criteria'):
         setattr(branch,name,copy.deepcopy(getattr(opt,name),memo))
