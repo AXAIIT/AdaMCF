@@ -73,3 +73,30 @@ for metric in ('pruned','finetuned'):
         text.append(f"- {metric} 阶段 {a} 减 {b} 为 {vals[a]-vals[b]:+.2f} 个百分点。")
 text.extend(['','同一训练轨迹内各周期存在相关性。此次仅一个种子，预训练模型可能见过诊断样本。请结合实际资源降幅解读终点差值，不能据此认定统计显著、等效或普遍最优。'])
 Path('report.md').write_text('\n'.join(text)+'\n',encoding='utf8')
+
+# Compare sets directly. Equal losses alone do not establish identical structures.
+text.extend(['','## 候选集合与实际更新幅度','',
+             '同一状态下比较软硬试探，配对步长取两个实际 L1 位移中的较小值。两者都大于 1e−7 时才计入匹配对照。', '',
+             '|参考轨迹|未匹配时选择不同|匹配后选择不同|实际累计 L1 位移|实际更新相对随机试探的胜 / 负 / 平|',
+             '|---|---:|---:|---:|---:|'])
+for a in ('hard','soft'):
+    experiments=rows(Path(a)/'paired.jsonl')
+    def compare(x,y):
+        pairs=[r['decisions'] for r in experiments if x in r['decisions'] and y in r['decisions']]
+        diff=sum(set(t[x]['selected'])!=set(t[y]['selected']) for t in pairs)
+        return f'{diff}/{len(pairs)}'
+    movement=sum(r['step_l1'] for r in rows(Path(a)/'diagnostics/zo.jsonl') if r['event']=='update')
+    delta=[r['decisions'][a]['mean']-r['decisions']['random']['mean'] for r in experiments]
+    wins=sum(v < -1e-7 for v in delta)
+    losses=sum(v > 1e-7 for v in delta)
+    text.append(f"|{a}|{compare('hard','soft')}|{compare('hard_matched','soft_matched')}|{movement:.5f}|{wins} / {losses} / {len(delta)-wins-losses}|")
+text.extend(['','匹配试探沿用同一历史 EMA，只改变当前步骤。随机试探基于硬掩码梯度，不能替代完整的软掩码随机方向训练。','',
+             '## 各轨迹最终删除集合的差异',''])
+sets={}
+for a in arms:
+    sets[a]={i for r in rows(Path(a)/'diagnostics/zo.jsonl') if r['event']=='commit' for i in r['selected']}
+    assert len(sets[a])==data[a]['final']['selected']
+for i,a in enumerate(arms):
+    for b in arms[i+1:]:
+        text.append(f'- {a} 相对 {b} 独有 {len(sets[a]-sets[b])} 个删除组，反向为 {len(sets[b]-sets[a])} 个。')
+Path('report.md').write_text('\n'.join(text)+'\n',encoding='utf8')
