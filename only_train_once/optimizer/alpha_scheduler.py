@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 import numpy as np
 import torch
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Optional, List, Tuple
 from torch.utils.data import DataLoader, Subset
 
@@ -25,7 +25,7 @@ class AlphaScheduleConfig:
     max_step_l1: float = 0.18       # 单次 Δα 的 L1 范数上限（防止更新过大，破坏优化的稳定性），设置 α 权重单次更新幅度的信赖域（Trust Region）限制，
 
     # 探索性评估参数
-    eval_drop_ratio: Optional[float] = 0.0  # 评估阶段的剪枝比例（None 表示与训练阶段一致）
+    eval_drop_ratio: float = 0.0  # Retained fraction during production probes
 
     # 调整策略相关参数
     start_after_period: int = 0  # 前几个周期不更新 α
@@ -202,6 +202,8 @@ class LossGuidedAlphaScheduler:
         if cur_p >= backend.pruning_periods:
             return
         ratio = 0.7 if is_warmup else cfg.eval_drop_ratio
+        if cfg.eval_batch_limit < 1:
+            raise ValueError("At least one evaluation microbatch is required")
         if ratio is None or not 0 <= ratio <= 1 or cfg.eps <= 0:
             raise ValueError("Invalid evaluation ratio or epsilon")
         backend.compute_grad_variant()
@@ -221,6 +223,14 @@ class LossGuidedAlphaScheduler:
         if cfg.diagnostic_dir:
             dest = Path(cfg.diagnostic_dir) / 'scores'
             dest.mkdir(parents=True, exist_ok=True)
+            if not getattr(self, '_logged_config', False):
+                self._record('config', config={**asdict(cfg), 'diagnostic_dir': str(dest.parent)},
+                             divisible=int(backend.group_divisible),
+                             quotas=list(map(int, backend.active_num_redundant_groups)),
+                             layers=[dict(start=int(g['global_start_idx']), size=int(g['num_groups']),
+                                          names=list(g['p_names'])) for g in backend.param_groups
+                                     if g['is_prunable'] and not g['is_auxiliary']])
+                self._logged_config = True
             np.savez_compressed(dest / f'step_{backend.num_steps+1:08d}.npz',
                 used=np.asarray(backend.pruned_group_idxes, dtype=np.int64),
                 **{key: torch.cat([group['_raw_scores'][key] for group in backend.param_groups

@@ -84,20 +84,20 @@ def verify_state(model, scheduler, batches, loss):
     check()
 
 
-def run(rho, div, model_state, x, y):
+def run(rho, div, model_state, x, y, stress=False):
     torch.manual_seed(42)
-    dest = out / ('rho_%s_div_%d' % (rho, div))
+    dest = out / (('stress_' if stress else '') + 'rho_%s_div_%d' % (rho, div))
     dest.mkdir()
     model = resnet110(num_classes=100)
     model.load_state_dict(model_state,strict=True)
     oto = only_train_once.OTO(model=model, dummy_input=x[:1])
-    cfg = dict(diagnostic_dir=str(dest), eval_drop_ratio=rho, min_gap_std=1e8,
+    cfg = dict(eps=.19 if stress else .03, diagnostic_dir=str(dest), eval_drop_ratio=rho, min_gap_std=1e8,
                warmup_updates=0, eval_batch_limit=2, eval_batch_grow_every=1)
     opt = oto.hesso(variant='sgd',lr=.01,first_momentum=.9,second_momentum=0.,
                     dampening=0.,weight_decay=1e-4,target_group_sparsity=.5,
                     start_pruning_step=0,pruning_periods=4,pruning_steps=12,
                     group_divisible=div,device='cpu',alpha_scheduler_cfg=cfg)
-    opt.active_num_redundant_groups=[22,16,0,10]
+    opt.active_num_redundant_groups=[128,96,0,80] if stress else [22,16,0,10]
     opt.target_num_redundant_groups=sum(opt.active_num_redundant_groups)
     sch=opt.alpha_scheduler
     loss=torch.nn.CrossEntropyLoss()
@@ -128,10 +128,34 @@ def run(rho, div, model_state, x, y):
     assert len(rows('commit'))==4 and all(r['match'] for r in rows('commit'))
     assert len(rows('candidate'))==30 and len(rows('update'))==3
     assert not any(r['period']==2 for r in rows('candidate'))
+    # Rebuild all candidate decisions independently from the saved score matrices.
+    layout=rows('config')[0]['layers']
+    for r in rows('candidate'):
+        with np.load(dest / 'scores' / f"step_{r['step']:08d}.npz") as snap:
+            a=np.array(r['alpha'],dtype=np.float32)
+            a=np.maximum(a,1e-8)
+            a=a/a.sum()
+            score=sum(w*snap[key] for w,key in zip(a,sch.keys))
+            used=set(snap['used'].tolist())
+            free=sorted(set(range(len(score)))-used,key=lambda j:(score[j],j))
+            raw=free[:opt.active_num_redundant_groups[r['period']]]
+            assert raw==r['raw']
+            picked=set()
+            for layer in layout:
+                group=set(range(layer['start'],layer['start']+layer['size']))-used
+                chosen=[j for j in raw if j in group]
+                while chosen and (len(group)==len(chosen) or (len(group)-len(chosen))%div):
+                    chosen.pop()
+                picked.update(chosen)
+            assert picked==set(r['selected'])
+    if stress:
+        assert any(r['switched'] for r in rows('coordinate'))
+        if rho!=1:
+            assert any(r['step_l1']>1e-6 for r in rows('update'))
     if rho==1:
         assert not any(r['gradient'] for r in rows('coordinate'))
     assert len(set(opt.pruned_group_idxes))==len(opt.pruned_group_idxes)
-    return dict(rho=rho,divisible=div,commits=4,matched=4,probes=len(rows('candidate')),
+    return dict(rho=rho,stress=stress,divisible=div,commits=4,matched=4,probes=len(rows('candidate')),
                 nonzero=sum(abs(r['gradient'])>1e-7 for r in rows('coordinate')),
                 switched=sum(r['switched'] for r in rows('coordinate')),
                 changed=sum(r['changed'] for r in rows('update')),
@@ -155,9 +179,10 @@ if __name__=='__main__':
                 source=only_train_once.__file__,device='cpu',seed=42,
                 checkpoint=hashlib.sha256(ckpt.read_bytes()).hexdigest(),
                 train_ids=list(range(4)),probe_ids=[[4,5],[6,7]],selection_cases=1003,
-                quotas=[22,16,0,10],results=[])
-    for rho,div in [(0.,1),(.7,1),(1.,1),(.7,2)]:
-        result=run(rho,div,state,x,y)
+                quotas=[22,16,0,10],stress_quotas=[128,96,0,80],results=[])
+    for rho,div,stress in [(0.,1,False),(.7,1,False),(1.,1,False),(.7,2,False),
+                           (0.,1,True),(.7,1,True),(1.,1,True)]:
+        result=run(rho,div,state,x,y,stress)
         print(result,flush=True)
         report['results'].append(result)
     (out/'summary.json').write_text(json.dumps(report,indent=2))
