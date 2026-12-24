@@ -265,8 +265,11 @@ class HESSO(BaseHybridSparseOptimizer):
                 sum(g['_raw_scores'][key] * w for key, w in zip(self._alpha_keys, weights))
                 for g in groups
             ])
-        return select(scores.detach().float().cpu().numpy(), groups, self.pruned_group_idxes,
+        plan = select(scores.detach().float().cpu().numpy(), groups, self.pruned_group_idxes,
                       self.active_num_redundant_groups[self.curr_pruning_period], self.group_divisible)
+        if alpha is not None:
+            plan.weights = weights
+        return plan
 
     def identify_redundant_groups(self):
         plan = self.selection_plan()

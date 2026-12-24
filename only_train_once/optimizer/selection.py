@@ -12,6 +12,7 @@ class Plan:
     local: dict
     gap: Optional[float]
     remaining: int
+    weights: Optional[list] = None
 
     @property
     def shortfall(self):

@@ -132,9 +132,9 @@ def run(rho, div, model_state, x, y, stress=False):
     layout=rows('config')[0]['layers']
     for r in rows('candidate'):
         with np.load(dest / 'scores' / f"step_{r['step']:08d}.npz") as snap:
-            a=np.array(r['alpha'],dtype=np.float32)
-            a=np.maximum(a,1e-8)
-            a=a/a.sum()
+            # Replay with the exact normalized FP32 coefficients used on device.
+            a=np.asarray(r['weights'],dtype=np.float32)
+            assert np.allclose(a,r['alpha'],rtol=1e-6,atol=1e-8)
             score=sum(w*snap[key] for w,key in zip(a,sch.keys))
             used=set(snap['used'].tolist())
             free=sorted(set(range(len(score)))-used,key=lambda j:(score[j],j))

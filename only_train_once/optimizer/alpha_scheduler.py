@@ -267,7 +267,7 @@ class LossGuidedAlphaScheduler:
                 pair.append((proposal, values.mean()))
                 if cfg.diagnostic_dir:
                     self._record('candidate', key=key, sign=sign, alpha=a.tolist(),
-                                 raw=proposal.raw, selected=proposal.selected, ratio=ratio,
+                                 weights=proposal.weights, raw=proposal.raw, selected=proposal.selected, ratio=ratio,
                                  shortfall=proposal.shortfall, batch_indices=indices,
                                  losses=values.tolist(), mean=values.mean().item())
             (pos, lp), (neg, lm) = pair
