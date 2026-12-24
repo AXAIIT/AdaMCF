@@ -194,6 +194,47 @@ class LossGuidedAlphaScheduler:
                 for module, training in modes:
                     module.training = training
 
+    def direction(self, gradient):
+        return gradient
+
+    @torch.no_grad()
+    def propose(self, g):
+        """Compute a trial step without committing optimizer state."""
+        cfg, before, ema = self.cfg, self.alpha, self.g_ema
+        # 梯度 EMA 平滑
+        if cfg.g_ema_gamma > 0:
+            ema = cfg.g_ema_gamma * self.g_ema + (1 - cfg.g_ema_gamma) * g
+            g_eff = ema
+        else:
+            g_eff = g
+
+        # 动量 + SGD 更新
+        momentum = cfg.momentum * self.m + (1 - cfg.momentum) * g_eff if cfg.momentum > 0 else g_eff
+        raw_new = self.alpha - cfg.lr * momentum
+        raw_new = torch.clamp(raw_new, min=1e-8)
+        raw_new = raw_new / raw_new.sum()
+
+        unconstrained = (raw_new - before).abs().sum()
+        # 信赖域裁剪（L1）
+        if cfg.max_step_l1 is not None and cfg.max_step_l1 > 0:
+            delta = raw_new - self.alpha
+            l1 = delta.abs().sum()
+            if l1 > cfg.max_step_l1:
+                delta = delta * (cfg.max_step_l1 / (l1 + 1e-12))
+            raw_new = self.alpha + delta
+            raw_new = torch.clamp(raw_new, min=1e-8)
+            raw_new = raw_new / raw_new.sum()
+
+        # α EMA 平滑
+        if cfg.ema_gamma > 0:
+            result = (1 - cfg.ema_gamma) * self.alpha + cfg.ema_gamma * raw_new
+            result = torch.clamp(result, min=1e-8)
+            result = result / result.sum()
+        else:
+            result = raw_new
+
+        return result, ema, momentum, unconstrained, g_eff
+
     @torch.no_grad()
     def update(self, model, criterion, inputs, targets, t_in_period=0):
         cfg, backend = self.cfg, self.backend
@@ -280,37 +321,8 @@ class LossGuidedAlphaScheduler:
                              gradient=g[k].item())
         self._eval_cursor = cursor + count
 
-        # 梯度 EMA 平滑
-        if cfg.g_ema_gamma > 0:
-            self.g_ema = cfg.g_ema_gamma * self.g_ema + (1 - cfg.g_ema_gamma) * g
-            g_eff = self.g_ema
-        else:
-            g_eff = g
-
-        # 动量 + SGD 更新
-        self.m = cfg.momentum * self.m + (1 - cfg.momentum) * g_eff if cfg.momentum > 0 else g_eff
-        raw_new = self.alpha - cfg.lr * self.m
-        raw_new = torch.clamp(raw_new, min=1e-8)
-        raw_new = raw_new / raw_new.sum()
-
-        unconstrained = (raw_new - before).abs().sum()
-        # 信赖域裁剪（L1）
-        if cfg.max_step_l1 is not None and cfg.max_step_l1 > 0:
-            delta = raw_new - self.alpha
-            l1 = delta.abs().sum()
-            if l1 > cfg.max_step_l1:
-                delta = delta * (cfg.max_step_l1 / (l1 + 1e-12))
-            raw_new = self.alpha + delta
-            raw_new = torch.clamp(raw_new, min=1e-8)
-            raw_new = raw_new / raw_new.sum()
-
-        # α EMA 平滑
-        if cfg.ema_gamma > 0:
-            self.alpha = (1 - cfg.ema_gamma) * self.alpha + cfg.ema_gamma * raw_new
-            self.alpha = torch.clamp(self.alpha, min=1e-8)
-            self.alpha = self.alpha / self.alpha.sum()
-        else:
-            self.alpha = raw_new
+        direction = self.direction(g)
+        self.alpha, self.g_ema, self.m, unconstrained, g_eff = self.propose(direction)
 
         # 更新后端的权重和聚合
         for i, k in enumerate(self.keys):
@@ -320,7 +332,7 @@ class LossGuidedAlphaScheduler:
         if not is_warmup:
             self._expected = (cur_p, post.selected)
         if cfg.diagnostic_dir:
-            self._record('update', alpha=self.alpha.tolist(), raw_gradient=g.tolist(),
+            self._record('update', alpha=self.alpha.tolist(), raw_gradient=g.tolist(), direction=direction.tolist(),
                          filtered_gradient=g_eff.tolist(), momentum=self.m.tolist(),
                          step_l1=(self.alpha-before).abs().sum().item(),
                          before_clip_l1=unconstrained.item(),
