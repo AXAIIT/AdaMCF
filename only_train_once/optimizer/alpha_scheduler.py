@@ -155,16 +155,11 @@ class LossGuidedAlphaScheduler:
         if cur_p < cfg.start_after_period or (cur_p % max(1, cfg.update_stride) != 0):
             return
 
-        # 置信门限策略：边界清晰则跳过更新
-        s = torch.cat(self.backend.global_scores, dim=0).detach()
-        k_new = self.backend.active_num_redundant_groups[self.backend.curr_pruning_period]
-        k_all = len(self.backend.pruned_group_idxes) + k_new
-        if 1 <= k_all < s.numel():
-            s_sorted, _ = torch.sort(s)
-            margin = (s_sorted[k_all] - s_sorted[k_all - 1]).abs()
-            sigma = s.std().clamp_min(1e-8)
-            if (margin / sigma) > cfg.min_gap_std:
-                return
+        plan = self.backend.selection_plan()
+        if plan.quota == 0 or plan.remaining == 0:
+            return
+        if plan.gap is not None and plan.gap > cfg.min_gap_std:
+            return
 
         # 设置评估阶段的 drop ratio
         # T = max(1, int(self.backend.pruning_period_duration))

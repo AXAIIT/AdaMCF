@@ -252,73 +252,33 @@ class HESSO(BaseHybridSparseOptimizer):
         return ((next_steps - self.start_pruning_step - 1) % self.pruning_period_duration) == 0
 
 
-    def _select_naive(self, order_all: np.ndarray, scores_np: np.ndarray, K: int, pool_size: int = None, tie_policy: str = 'current'):
-        """
-        原始方案：直接按分数从小到大取 K 个未被剪的全局索引。
-        """
-        # 1) 候选序列（升序）：默认用传入的 order_all
-        idx_seq = np.asarray(order_all, dtype=np.int64)
-        if pool_size is not None:
-            idx_seq = idx_seq[:int(pool_size)]
-
-        # 2) 去掉已经剪过的
-        if self.pruned_group_idxes:
-            used = np.asarray(self.pruned_group_idxes, dtype=idx_seq.dtype)
-            mask = ~np.isin(idx_seq, used)
-            idx_seq = idx_seq[mask]
-
-        # 3) 取前 K 个（若不足则取能取到的那么多）
-        picked = idx_seq[:int(K)].tolist()
-        return picked, {"method": "orig_minK", "picked": len(picked)}
-
+    @torch.no_grad()
+    def selection_plan(self, alpha=None):
+        from .selection import select
+        groups = [g for g in self.param_groups if g['is_prunable'] and not g['is_auxiliary']]
+        if alpha is None:
+            scores = torch.cat(self.global_scores)
+        else:
+            alpha = alpha.to(self.device, dtype=torch.float32).clamp_min(1e-8)
+            weights = (alpha / alpha.sum()).tolist()
+            scores = torch.cat([
+                sum(g['_raw_scores'][key] * w for key, w in zip(self._alpha_keys, weights))
+                for g in groups
+            ])
+        return select(scores.detach().float().cpu().numpy(), groups, self.pruned_group_idxes,
+                      self.active_num_redundant_groups[self.curr_pruning_period], self.group_divisible)
 
     def identify_redundant_groups(self):
-        # 确定冗余组（使用 self.global_scores 对应的 overall 分数）
-        global_scores = torch.cat(self.global_scores, dim=0)
-        curr_active_num_redundant_groups = self.active_num_redundant_groups[self.curr_pruning_period]
-        # 统一升序排序 + 排除已剪
-        scores_np = global_scores.detach().cpu().numpy()
-        order_all = np.argsort(scores_np).tolist()  # 分数小→更冗余
-        if self.pruned_group_idxes:
-            used = set(self.pruned_group_idxes)
-            order_all = [i for i in order_all if i not in used]
-
-        K_final = int(curr_active_num_redundant_groups)
-        K_final = min(K_final, len(order_all))
-
-        picked_global, info = self._select_naive(order_all, scores_np, K_final, pool_size=None, tie_policy='current')
-
-        top_indices = np.array(picked_global, dtype=np.int64)
-        self.pruned_group_idxes.extend(picked_global)
-
+        plan = self.selection_plan()
+        self.pruned_group_idxes.extend(plan.selected)
+        self.target_num_redundant_groups -= plan.shortfall
         for group in self.param_groups:
             if group['is_prunable'] and not group['is_auxiliary']:
-                global_active_redundant_idx = np.intersect1d(top_indices, group['global_idxes'])
-
-                group['active_redundant_idxes'] = (global_active_redundant_idx - group['global_start_idx']).tolist()
-                group['active_redundant_idxes'] = [i for i in group['active_redundant_idxes'] if 0 <= i < group['num_groups']]
-
-                if group['num_groups'] < self.group_divisible:
-                    group['active_redundant_idxes'].clear()
-                    group['important_idxes'] = [i for i in range(group['num_groups']) if i not in group['pruned_idxes']]
-                    continue
-                else:
-                    curr_num_important_groups = len(group['important_idxes'])
-                    trial_num_important_groups = curr_num_important_groups - len(group['active_redundant_idxes'])
-
-                    if trial_num_important_groups % self.group_divisible != 0 or trial_num_important_groups <= 0:
-                        ratio = trial_num_important_groups // self.group_divisible + 1
-                        if ratio <= 1 or trial_num_important_groups == 0:
-                            refined_num_important_groups = max(int(self.group_divisible), 1)
-                        else:
-                            refined_num_important_groups = max(int(ratio * self.group_divisible), int(self.group_divisible))
-                        refined_num_important_groups = min(group['num_groups'], refined_num_important_groups)
-                        refined_num_active_redundant_groups = group['num_groups'] - len(group['pruned_idxes']) - refined_num_important_groups
-
-                        self.target_num_redundant_groups += (refined_num_active_redundant_groups - len(group['active_redundant_idxes']))
-                        group['active_redundant_idxes'] = group['active_redundant_idxes'][:refined_num_active_redundant_groups]
-
-                group['important_idxes'] = [i for i in group['important_idxes'] if (i not in group['active_redundant_idxes'] and i not in group['pruned_idxes'])]
+                active = plan.local.get(id(group), [])
+                group['active_redundant_idxes'] = active
+                removed = set(group['pruned_idxes']).union(active)
+                group['important_idxes'] = [i for i in range(group['num_groups']) if i not in removed]
+        return plan
 
     def commit_redundant_idxes(self):
         for group in self.param_groups:
@@ -557,50 +517,8 @@ class HESSO(BaseHybridSparseOptimizer):
         self.global_scores = global_scores_new
 
     @torch.no_grad()
-    def _dry_pick_active_by_alpha(self, alpha_vec: torch.Tensor):
-        """
-        在不改内部状态的情况下：用给定 α 计算“候选 overall”并干跑一次 top-K，
-        返回 {id(group): [local_idx, ...]} 的映射，仅用于临时缩放评估。
-        """
-        # 构造“候选 overall”（不写回 importance_scores / global_scores）
-        cand_global = []
-        per_group_overall = {}
-        for group in self.param_groups:
-            if group['is_prunable'] and not group['is_auxiliary']:
-                overall = None
-                for i, proxy_name in enumerate(self._alpha_keys):
-                    if proxy_name not in group['_raw_scores']:
-                        continue
-                    contrib = group['_raw_scores'][proxy_name] * float(alpha_vec[i].item())
-                    overall = contrib.clone() if overall is None else (overall + contrib)
-                per_group_overall[id(group)] = overall
-                cand_global.append(overall)
-        if len(cand_global) == 0:
-            return {}
-
-        global_scores = torch.cat(cand_global, dim=0)
-
-        # 复用当前 period 的 quota 和“已剪集合”
-        curr_active_num = self.active_num_redundant_groups[self.curr_pruning_period]
-        curr_K = len(self.pruned_group_idxes) + curr_active_num
-        _, top_indices = torch.topk(-global_scores, curr_K)
-        top_indices = top_indices.cpu().numpy()
-        top_indices = np.setdiff1d(top_indices, self.pruned_group_idxes)[:curr_active_num].tolist()
-
-        # 映射到每个 group 的局部索引
-        plan = {}
-        global_cursor = 0
-        for group in self.param_groups:
-            if group['is_prunable'] and not group['is_auxiliary']:
-                gs = group['global_start_idx']
-                ge = gs + group['num_groups']
-                mask = (np.array(top_indices) >= gs) & (np.array(top_indices) < ge)
-                picked_global = np.array(top_indices)[mask]
-                local = (picked_global - gs).tolist()
-                if len(local) > 0:
-                    plan[id(group)] = local
-                global_cursor += group['num_groups']
-        return plan
+    def _dry_pick_active_by_alpha(self, alpha_vec):
+        return self.selection_plan(alpha_vec).local
 
     @torch.no_grad()
     def _apply_ratio_and_backup(self, group, local_idxes, ratio: float):
