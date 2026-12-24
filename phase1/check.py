@@ -1,0 +1,163 @@
+"""Run from a versioned checkout with PYTHONPATH pointing at that checkout."""
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+from torchvision import datasets, transforms
+import only_train_once
+from only_train_once.optimizer.selection import select
+
+root = Path(os.environ["OTO_ROOT"])
+out = Path(os.environ["RUN_DIR"])
+assert Path(only_train_once.__file__).resolve().parents[1] == Path(__file__).resolve().parents[1]
+base = root / "test/Ablation/resnet110_cifar100"
+sys.path.append(str(base))
+from model.model import resnet110
+
+
+def selection_checks():
+    group = dict(global_start_idx=0, num_groups=5)
+    plan = select([.8,.4,.7,.1,.9], [group], [4], 1, 1)
+    assert plan.selected == [3]
+    assert select([1]*5,[group],[0],2,1).selected == [1,2]
+    assert select([1]*5,[group],[],9,1).selected == [0,1,2,3]
+    rng = np.random.default_rng(42)
+    for _ in range(1000):
+        sizes = rng.integers(1, 20, size=4)
+        groups = [dict(global_start_idx=int(sum(sizes[:j])), num_groups=int(n))
+                  for j,n in enumerate(sizes)]
+        n = int(sum(sizes))
+        scores = rng.integers(0, 8, size=n)
+        used = np.flatnonzero(rng.random(n)<.3).tolist()
+        k = int(rng.integers(n+5))
+        d = int(rng.choice([1,2,4,8]))
+        p = select(scores, groups, used, k, d)
+        free = sorted(set(range(n))-set(used), key=lambda i:(scores[i],i))
+        assert p.raw == free[:k]
+        expected = []
+        for g in groups:
+            start = g['global_start_idx']
+            pool = [i for i in free if start<=i<start+g['num_groups']]
+            chosen = [i for i in pool if i in free[:k]]
+            while chosen and (len(pool)==len(chosen) or (len(pool)-len(chosen))%d):
+                chosen.pop()
+            assert sorted(i-start for i in chosen)==p.local.get(id(g),[])
+            expected.extend(chosen)
+        assert p.selected == [i for i in free if i in expected]
+    print("selection: 1003 cases passed", flush=True)
+
+
+def verify_state(model, scheduler, batches, loss):
+    backend = scheduler.backend
+    plans = []
+    for sign in [1,-1]:
+        a = scheduler.alpha.clone()
+        a[0] += sign*.03
+        plans.append(backend.selection_plan(a))
+    original = {k:v.clone() for k,v in model.state_dict().items()}
+    modes = [m.training for m in model.modules()]
+    rng = torch.get_rng_state()
+    def check():
+        assert all(torch.equal(v,original[k]) for k,v in model.state_dict().items())
+        assert modes == [m.training for m in model.modules()]
+        assert torch.equal(rng,torch.get_rng_state())
+    def evaluate(p):
+        values = scheduler._evaluate(model,loss,batches,p,.7)
+        check()
+        return values
+    fwd = [evaluate(p) for p in plans]
+    rev = [evaluate(p) for p in reversed(plans)]
+    assert all(torch.equal(a,b) for a,b in zip(fwd,reversed(rev)))
+    def fail(*args):
+        torch.rand(1)
+        raise RuntimeError('injected')
+    try:
+        scheduler._evaluate(model,fail,batches,plans[0],0.)
+    except RuntimeError as exc:
+        assert str(exc)=='injected'
+    else:
+        raise AssertionError('injected error swallowed')
+    check()
+
+
+def run(rho, div, model_state, x, y):
+    torch.manual_seed(42)
+    dest = out / ('rho_%s_div_%d' % (rho, div))
+    dest.mkdir()
+    model = resnet110(num_classes=100)
+    model.load_state_dict(model_state,strict=True)
+    oto = only_train_once.OTO(model=model, dummy_input=x[:1])
+    cfg = dict(diagnostic_dir=str(dest), eval_drop_ratio=rho, min_gap_std=1e8,
+               warmup_updates=0, eval_batch_limit=2, eval_batch_grow_every=1)
+    opt = oto.hesso(variant='sgd',lr=.01,first_momentum=.9,second_momentum=0.,
+                    dampening=0.,weight_decay=1e-4,target_group_sparsity=.5,
+                    start_pruning_step=0,pruning_periods=4,pruning_steps=12,
+                    group_divisible=div,device='cpu',alpha_scheduler_cfg=cfg)
+    opt.active_num_redundant_groups=[22,16,0,10]
+    opt.target_num_redundant_groups=sum(opt.active_num_redundant_groups)
+    sch=opt.alpha_scheduler
+    loss=torch.nn.CrossEntropyLoss()
+    model.train()
+    batches=[(x[4:6],y[4:6]),(x[6:8],y[6:8])]
+    for i in range(12):
+        opt.zero_grad()
+        loss(model(x[:4]),y[:4]).backward()
+        if opt.will_enter_new_period_on_next_step():
+            model.bn1.eval()
+            snapshot={k:v.clone() for k,v in model.state_dict().items()}
+            sch.update(model,loss,batches,None)
+            assert model.training and not model.bn1.training
+            assert all(torch.equal(v,snapshot[k]) for k,v in model.state_dict().items())
+            if i==0:
+                verify_state(model,sch,batches,loss)
+            model.train()
+        opt.step()
+        actual=[]
+        for group in opt.param_groups:
+            if group['is_prunable'] and not group['is_auxiliary']:
+                actual.extend(group['global_start_idx']+j for j in
+                              group['pruned_idxes']+group['active_redundant_idxes'])
+        assert sorted(actual)==sorted(opt.pruned_group_idxes)
+    records=[json.loads(line) for line in (dest/'zo.jsonl').read_text().splitlines()]
+    def rows(kind):
+        return [r for r in records if r['event']==kind]
+    assert len(rows('commit'))==4 and all(r['match'] for r in rows('commit'))
+    assert len(rows('candidate'))==30 and len(rows('update'))==3
+    assert not any(r['period']==2 for r in rows('candidate'))
+    if rho==1:
+        assert not any(r['gradient'] for r in rows('coordinate'))
+    assert len(set(opt.pruned_group_idxes))==len(opt.pruned_group_idxes)
+    return dict(rho=rho,divisible=div,commits=4,matched=4,probes=len(rows('candidate')),
+                nonzero=sum(abs(r['gradient'])>1e-7 for r in rows('coordinate')),
+                switched=sum(r['switched'] for r in rows('coordinate')),
+                changed=sum(r['changed'] for r in rows('update')),
+                shortfall=sum(r['shortfall'] for r in rows('commit')),
+                selected=len(opt.pruned_group_idxes))
+
+
+if __name__=='__main__':
+    torch.set_num_threads(2)
+    selection_checks()
+    ckpt=base/'model/best_model.pth'
+    state=torch.load(ckpt,map_location='cpu',weights_only=True)
+    state=state.get('state_dict',state.get('model',state))
+    state={k.removeprefix('module.'):v for k,v in state.items()}
+    data=datasets.CIFAR100(str(root.parent/'data/cifar100'),train=True,download=False,
+        transform=transforms.Compose([transforms.ToTensor(),transforms.Normalize(
+            (.5071,.4867,.4408),(.2675,.2565,.2761))]))
+    x=torch.stack([data[i][0] for i in range(8)])
+    y=torch.tensor(data.targets[:8])
+    report=dict(version=os.environ['REV'],torch=torch.__version__,python=sys.version,
+                source=only_train_once.__file__,device='cpu',seed=42,
+                checkpoint=hashlib.sha256(ckpt.read_bytes()).hexdigest(),
+                train_ids=list(range(4)),probe_ids=[[4,5],[6,7]],selection_cases=1003,
+                quotas=[22,16,0,10],results=[])
+    for rho,div in [(0.,1),(.7,1),(1.,1),(.7,2)]:
+        result=run(rho,div,state,x,y)
+        print(result,flush=True)
+        report['results'].append(result)
+    (out/'summary.json').write_text(json.dumps(report,indent=2))
