@@ -1,4 +1,8 @@
 import os
+import json
+import time
+from pathlib import Path
+import numpy as np
 import torch
 from dataclasses import dataclass, replace
 from typing import Optional, List, Tuple
@@ -36,6 +40,8 @@ class AlphaScheduleConfig:
     n_alpha_val: int = 5000          # 从 trainset 采样多少样本作为 α 子集
     alpha_seed: int = 42           # 采样子集的随机种子
 
+    diagnostic_dir: Optional[str] = None
+    eval_train_mode: bool = False
     warmup_updates: int = 5        # 预热 α 权重
 
 # 全局默认配置实例
@@ -132,142 +138,136 @@ class LossGuidedAlphaScheduler:
         self.m = torch.as_tensor(sd["m"], dtype=torch.float32, device=self.device)
         self.g_ema = torch.as_tensor(sd.get("g_ema", torch.zeros_like(self.alpha)), dtype=torch.float32, device=self.device)
 
+    def _record(self, event, **fields):
+        if not self.cfg.diagnostic_dir:
+            return
+        folder = Path(self.cfg.diagnostic_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        row = dict(event=event, period=int(self.backend.curr_pruning_period),
+                   step=int(self.backend.num_steps) + int(event != 'commit'), **fields)
+        with (folder / 'zo.jsonl').open('a', encoding='utf8') as f:
+            f.write(json.dumps(row, allow_nan=False) + '\n')
+
+    def check_commit(self, plan):
+        expected = getattr(self, '_expected', None)
+        self._expected = None
+        match = None if expected is None else expected == (
+            self.backend.curr_pruning_period, plan.selected)
+        self._record('commit', selected=plan.selected, raw=plan.raw,
+                     shortfall=plan.shortfall, quota=plan.quota, match=match)
+        if match is False:
+            raise RuntimeError("Virtual and production pruning plans differ")
+
+    @torch.no_grad()
+    def _evaluate(self, model, criterion, batches, plan, ratio):
+        modes = [(m, m.training) for m in model.modules()]
+        buffers = [(b, b.clone()) for b in model.buffers()]
+        backups, losses = [], []
+        devices = sorted({p.device.index for p in model.parameters() if p.is_cuda})
+        with torch.random.fork_rng(devices=devices):
+            try:
+                model.train(self.cfg.eval_train_mode)
+                for group in self.backend.param_groups:
+                    local = plan.local.get(id(group))
+                    if local:
+                        self.backend._apply_ratio_and_backup(group, local, ratio, backups)
+                for x, y in batches:
+                    if isinstance(x, dict):
+                        output = model(**x)
+                    elif isinstance(x, (tuple, list)):
+                        output = model(*x)
+                    else:
+                        output = model(x)
+                    loss = criterion(output, y)
+                    if isinstance(loss, (tuple, list)):
+                        loss = loss[0]
+                    losses.append(loss.detach().reshape(()).clone())
+                values = torch.stack(losses)
+                if not torch.isfinite(values).all():
+                    raise FloatingPointError("Non-finite candidate loss")
+                return values
+            finally:
+                self.backend._restore_from_backups(backups)
+                for buffer, saved in buffers:
+                    buffer.copy_(saved)
+                for module, training in modes:
+                    module.training = training
+
     @torch.no_grad()
     def update(self, model, criterion, inputs, targets, t_in_period=0):
-        """
-        使用中心有限差分法更新 α 权重。
-        inputs/targets 支持单个张量或微批列表。
-        """
-        assert self.backend is not None, "AlphaScheduler: backend is not attached."
-        cfg = self.cfg
-
-        is_warmup = self.backend.num_steps < self.backend.start_pruning_step
-
-        # 1) 构建梯度 variant
-        self.backend.compute_grad_variant()
-        self.backend._grad_variant_ready = True
-
-        # 2) 刷新重要性分数
-        self.backend.compute_importance_scores()
-
-        # 节流策略：跳过某些周期的更新
-        cur_p = self.backend.curr_pruning_period
-        if cur_p < cfg.start_after_period or (cur_p % max(1, cfg.update_stride) != 0):
+        cfg, backend = self.cfg, self.backend
+        started = time.perf_counter()
+        is_warmup = backend.num_steps < backend.start_pruning_step
+        cur_p = backend.curr_pruning_period
+        if cur_p >= backend.pruning_periods:
             return
-
-        plan = self.backend.selection_plan()
-        if plan.quota == 0 or plan.remaining == 0:
+        ratio = 0.7 if is_warmup else cfg.eval_drop_ratio
+        if ratio is None or not 0 <= ratio <= 1 or cfg.eps <= 0:
+            raise ValueError("Invalid evaluation ratio or epsilon")
+        backend.compute_grad_variant()
+        backend._grad_variant_ready = True
+        backend.compute_importance_scores()
+        plan = backend.selection_plan()
+        before = self.alpha.clone()
+        if not is_warmup:
+            self._expected = (cur_p, plan.selected)
+        reason = None
+        if not plan.quota or not plan.remaining:
+            reason = 'empty_budget'
+        elif cur_p < cfg.start_after_period or cur_p % max(1, cfg.update_stride):
+            reason = 'interval'
+        elif plan.gap is not None and plan.gap > cfg.min_gap_std:
+            reason = 'gap'
+        if cfg.diagnostic_dir:
+            dest = Path(cfg.diagnostic_dir) / 'scores'
+            dest.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(dest / f'step_{backend.num_steps+1:08d}.npz',
+                used=np.asarray(backend.pruned_group_idxes, dtype=np.int64),
+                **{key: torch.cat([group['_raw_scores'][key] for group in backend.param_groups
+                    if group['is_prunable'] and not group['is_auxiliary']]).detach().cpu().float().numpy()
+                    for key in self.keys})
+            self._record('start', warmup=is_warmup, keys=self.keys, ratio=ratio,
+                         alpha=before.tolist(), ema=self.g_ema.tolist(), eps=cfg.eps,
+                         quota=plan.quota, remaining=plan.remaining, gap=plan.gap,
+                         selected=plan.selected, raw=plan.raw, skip=reason)
+        if reason:
             return
-        if plan.gap is not None and plan.gap > cfg.min_gap_std:
-            return
-
-        # 设置评估阶段的 drop ratio
-        # T = max(1, int(self.backend.pruning_period_duration))
-        # den = float(max(1, T - t_in_period))
-        # ratio_train = (den - 1.0) / den
-        # ratio_eval = cfg.eval_drop_ratio if cfg.eval_drop_ratio is not None else ratio_train
-
-        if is_warmup:
-            ratio_eval = 0.7    # 预热阶段使用的剪枝比例
-        else:
-            ratio_eval = cfg.eval_drop_ratio
-
-        # 选择评估用的微批（动态增长 batchsize）
-        if isinstance(inputs, (list, tuple)):
-            grow_k = max(0, cur_p - cfg.start_after_period) // max(1, cfg.eval_batch_grow_every)
-            want = min(cfg.eval_batch_limit, 1 + grow_k)
-            N = len(inputs)
-            use_n = min(N, max(1, want))
-
-            if not hasattr(self, "_eval_cursor"):
-                self._eval_cursor = 0
-            start = self._eval_cursor % N
-            idxs = [(start + i) % N for i in range(use_n)]
-            eval_batches = [inputs[i] for i in idxs]
-            self._eval_cursor += use_n
-        else:
-            eval_batches = [(inputs, targets)]
-
-        def eval_with_alpha(a_vec: Tensor) -> Tensor:
-            self.backend._reaggregate_overall_from_alpha(a_vec)
-            plan = self.backend._dry_pick_active_by_alpha(a_vec)
-
-            total_loss = 0.0
-            n = 0
-            for (vx, vy) in eval_batches:
-                backups_all = []
-                for group in self.backend.param_groups:
-                    if group.get('is_prunable', False) and not group.get('is_auxiliary', False):
-                        local = plan.get(id(group), [])
-                        if local:
-                            backups_all += self.backend._apply_ratio_and_backup(group, local, ratio_eval)
-
-                was_training = model.training
-                use_train_fwd = False
-                L = None
-
-                # 定义一个内部辅助函数来处理 loss 返回值可能是 tuple 的情况
-                def get_loss_value(output, target):
-                    ret = criterion(output, target)
-                    if isinstance(ret, (tuple, list)):
-                        return ret[0]  # YOLO ComputeLoss 返回 (loss, items)
-                    return ret
-
+        pool = inputs if isinstance(inputs, (list, tuple)) else [(inputs, targets)]
+        if not len(pool):
+            raise ValueError("Empty alpha evaluation pool")
+        count = min(len(pool), cfg.eval_batch_limit,
+                    1 + (cur_p - cfg.start_after_period) // max(1, cfg.eval_batch_grow_every))
+        cursor = getattr(self, '_eval_cursor', 0)
+        indices = [(cursor + j) % len(pool) for j in range(count)]
+        batches = [pool[j] for j in indices]
+        g = torch.zeros_like(before)
+        for k, key in enumerate(self.keys):
+            pair = []
+            for sign in (1, -1):
+                a = before.clone()
+                a[k] += sign * cfg.eps
+                a = a.clamp_min(1e-8)
+                a = a / a.sum()
+                proposal = backend.selection_plan(a)
                 try:
-                    model.eval()
-                    if isinstance(vx, dict):
-                        out = model(**vx)
-                    elif isinstance(vx, (list, tuple)):
-                        out = model(*vx)
-                    else:
-                        out = model(vx)
-                    
-                    # 修改：使用 get_loss_value 处理 tuple 返回值
-                    L = get_loss_value(out, vy).detach()
-
-                except (IndexError, RuntimeError, ValueError) as e:
-                    # 捕获 YOLO 在 eval 模式下可能的 build_targets 越界等问题
-                    use_train_fwd = True
-
-                if use_train_fwd:
-                    model.train()
-                    if isinstance(vx, dict):
-                        out = model(**vx)
-                    elif isinstance(vx, (list, tuple)):
-                        out = model(*vx)
-                    else:
-                        out = model(vx)
-                    
-                    # 修改：同样使用 get_loss_value
-                    L = get_loss_value(out, vy).detach()
-
-                # 恢复原始模式
-                if not was_training:
-                    model.eval()
-                else:
-                    model.train()
-
-                if was_training:
-                    model.train()
-
-                self.backend._restore_from_backups(backups_all)
-
-                total_loss += L
-                n += 1
-            return total_loss / max(1, n)
-
-        # 中心差分法估计梯度
-        K = len(self.alpha)
-        g = torch.zeros_like(self.alpha)
-        for k in range(K):
-            a_plus  = self.alpha.clone(); a_plus[k]  += cfg.eps
-            a_minus = self.alpha.clone(); a_minus[k] -= cfg.eps
-            a_plus  = torch.clamp(a_plus,  min=1e-8); a_plus  = a_plus  / a_plus.sum()
-            a_minus = torch.clamp(a_minus, min=1e-8); a_minus = a_minus / a_minus.sum()
-
-            Lp = eval_with_alpha(a_plus)
-            Lm = eval_with_alpha(a_minus)
-            g[k] = (Lp - Lm) / (2.0 * cfg.eps)
+                    values = self._evaluate(model, criterion, batches, proposal, ratio)
+                except Exception as exc:
+                    self._record('error', key=key, sign=sign, error=type(exc).__name__)
+                    raise
+                pair.append((proposal, values.mean()))
+                if cfg.diagnostic_dir:
+                    self._record('candidate', key=key, sign=sign, alpha=a.tolist(),
+                                 raw=proposal.raw, selected=proposal.selected, ratio=ratio,
+                                 shortfall=proposal.shortfall, batch_indices=indices,
+                                 losses=values.tolist(), mean=values.mean().item())
+            (pos, lp), (neg, lm) = pair
+            g[k] = (lp - lm) / (2 * cfg.eps)
+            if cfg.diagnostic_dir:
+                self._record('coordinate', key=key, delta_loss=(lp-lm).item(),
+                             switched=set(pos.selected) != set(neg.selected),
+                             symmetric_difference=len(set(pos.selected) ^ set(neg.selected)),
+                             gradient=g[k].item())
+        self._eval_cursor = cursor + count
 
         # 梯度 EMA 平滑
         if cfg.g_ema_gamma > 0:
@@ -282,6 +282,7 @@ class LossGuidedAlphaScheduler:
         raw_new = torch.clamp(raw_new, min=1e-8)
         raw_new = raw_new / raw_new.sum()
 
+        unconstrained = (raw_new - before).abs().sum()
         # 信赖域裁剪（L1）
         if cfg.max_step_l1 is not None and cfg.max_step_l1 > 0:
             delta = raw_new - self.alpha
@@ -304,6 +305,19 @@ class LossGuidedAlphaScheduler:
         for i, k in enumerate(self.keys):
             self.backend.importance_score_criteria[k] = float(self.alpha[i].item())
         self.backend._reaggregate_overall_from_alpha(self.alpha)
+        post = backend.selection_plan(self.alpha)
+        if not is_warmup:
+            self._expected = (cur_p, post.selected)
+        if cfg.diagnostic_dir:
+            self._record('update', alpha=self.alpha.tolist(), raw_gradient=g.tolist(),
+                         filtered_gradient=g_eff.tolist(), momentum=self.m.tolist(),
+                         step_l1=(self.alpha-before).abs().sum().item(),
+                         before_clip_l1=unconstrained.item(),
+                         clipped=bool(cfg.max_step_l1 and cfg.max_step_l1 > 0 and
+                                      unconstrained > cfg.max_step_l1),
+                         selected=post.selected, changed=set(post.selected) != set(plan.selected),
+                         forwards=2 * len(self.keys) * count,
+                         seconds=time.perf_counter()-started)
 
 
 # === 下面是给外部脚本使用的工具函数 ===

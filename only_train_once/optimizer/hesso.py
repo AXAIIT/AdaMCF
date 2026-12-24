@@ -270,6 +270,7 @@ class HESSO(BaseHybridSparseOptimizer):
 
     def identify_redundant_groups(self):
         plan = self.selection_plan()
+        self.alpha_scheduler.check_commit(plan)
         self.pruned_group_idxes.extend(plan.selected)
         self.target_num_redundant_groups -= plan.shortfall
         for group in self.param_groups:
@@ -521,12 +522,13 @@ class HESSO(BaseHybridSparseOptimizer):
         return self.selection_plan(alpha_vec).local
 
     @torch.no_grad()
-    def _apply_ratio_and_backup(self, group, local_idxes, ratio: float):
+    def _apply_ratio_and_backup(self, group, local_idxes, ratio: float, backups=None):
         """
         对某个 group 的局部索引做临时缩放（乘以 ratio），并返回备份以便恢复。
         兼容 TRANSPOSE/BASIC；辅助参数按你原训练期逻辑对齐处理。
         """
-        backups = []
+        if backups is None:
+            backups = []
         for p, p_transform in zip(group['params'], group['p_transform']):
             idx = index_transformation_param_group(local_idxes, p_transform, group)
             if len(idx) == 0:
@@ -534,12 +536,12 @@ class HESSO(BaseHybridSparseOptimizer):
             idx_t = torch.as_tensor(idx, dtype=torch.long, device=p.data.device)
             if pruning_axis(p_transform) == 1 and len(p.data.shape) > 1:
                 orig = p.data[:, idx_t, ...].clone()
-                p.data[:, idx_t, ...] *= ratio
                 backups.append(("param_col", p, idx_t, orig))
+                p.data[:, idx_t, ...] *= ratio
             else:
                 orig = p.data[idx_t].clone()
-                p.data[idx_t] *= ratio
                 backups.append(("param_row", p, idx_t, orig))
+                p.data[idx_t] *= ratio
 
         # 辅助参数：按 BASIC 对齐 + 边界检查
         for ng_id, offset in group['auxiliary_ngs']:
@@ -553,8 +555,8 @@ class HESSO(BaseHybridSparseOptimizer):
                     continue
                 idx_t = torch.as_tensor(valid, dtype=torch.long, device=aux_p.data.device)
                 orig = aux_p.data[idx_t, ...].clone()
-                aux_p.data[idx_t, ...] *= ratio
                 backups.append(("aux_row", aux_p, idx_t, orig))
+                aux_p.data[idx_t, ...] *= ratio
         return backups
 
     @torch.no_grad()
