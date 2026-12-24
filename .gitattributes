@@ -24,3 +24,5 @@
 *.jpeg binary
 *.svg binary
 *.pdf binary
+
+*.sh text eol=lf
