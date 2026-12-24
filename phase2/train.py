@@ -132,13 +132,19 @@ def train():
     opt = oto.hesso(variant='sgd',lr=.01,first_momentum=.9,second_momentum=0.,
         dampening=0.,weight_decay=1e-4,target_group_sparsity=.5,
         start_pruning_step=warm*n,pruning_periods=periods,pruning_steps=periods*n,
-        pruning_schedule_mode='cosine_front',group_divisible=1,device='cuda',
+        pruning_schedule_mode='uniform',group_divisible=1,device='cuda',
         alpha_scheduler_cfg=dict(diagnostic_dir='diagnostics',eval_drop_ratio=.7 if arm=='soft' else 0.,
             start_after_period=periods if arm=='uniform' else 0, warmup_updates=0,eval_batch_limit=4,
             eval_batch_grow_every=1,eps=.19 if smoke else .03,min_gap_std=1e6 if smoke else .2))
     if smoke:
-        opt.active_num_redundant_groups = [128,96,80]
         opt.target_num_redundant_groups = 304
+        opt.active_num_redundant_groups = opt._build_period_quota(304, periods, 'uniform')
+    total = 304 if smoke else 1064
+    targets = [(2*j*total+periods)//(2*periods) for j in range(periods+1)]
+    quotas = [b-a for a,b in zip(targets,targets[1:])]
+    if list(opt.active_num_redundant_groups) != quotas or opt.target_num_redundant_groups != total:
+        raise ValueError("Expected cumulative uniform pruning quotas")
+
     sch = Paired(opt._alpha_keys,device='cuda',cfg=opt.alpha_scheduler_cfg)
     sch.attach_backend(opt)
     sch.arm, sch.seed, sch.probe_data = arm,seed,(model,criterion,pool,diagnostic)
@@ -147,7 +153,7 @@ def train():
     meta=dict(rev=os.environ['REV'],arm=arm,seed=seed,smoke=smoke,initial=initial,
         epochs=[warm,periods,ft],checkpoint=digest(ckpt),model_source=digest(base/'model/model.py'),
         device=torch.cuda.get_device_name(),torch=torch.__version__,gpu=os.environ['CUDA_VISIBLE_DEVICES'],
-        steps=n,quotas=opt.active_num_redundant_groups,paired=arm in ('hard','soft'))
+        steps=n,pruning_schedule='uniform',lr_schedule='cosine',quotas=quotas,paired=arm in ('hard','soft'))
     Path('meta.json').write_text(json.dumps(meta,indent=2))
     for epoch in range(warm+periods):
         tick=time.monotonic()
@@ -170,6 +176,10 @@ def train():
                     if p in (0,10,20,30,40,50,60,70,80):
                         measured=recovery(model,opt,steps,sch.branches,held,p)
             opt.step()
+        if p >= 0:
+            executed = len(opt.pruned_group_idxes)
+            if executed != targets[p+1] or opt.curr_pruning_period != p+1:
+                raise RuntimeError(f'Period {p}: {executed} groups vs {targets[p+1]} planned')
         if measured is not None:
             prod=evaluate(model,held)
             expected=measured[tuple(sorted(sch.branches[arm][1]))]
@@ -188,6 +198,9 @@ def train():
     events=[json.loads(t) for t in Path('diagnostics/zo.jsonl').read_text().splitlines()]
     commits=[r for r in events if r['event']=='commit']
     assert len(commits)==periods and all(r['match'] for r in commits)
+    for p, commit in enumerate(commits):
+        assert commit['period']==p and commit['quota']==quotas[p]
+        assert len(commit['selected'])==quotas[p] and commit['shortfall']==0
     assert len(set(opt.pruned_group_idxes))==len(opt.pruned_group_idxes)
     assert sum(r['shortfall'] for r in commits)+len(opt.pruned_group_idxes)==sum(meta['quotas'])
     if len(opt.pruned_group_idxes)!=sum(meta['quotas']):

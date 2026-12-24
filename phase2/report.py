@@ -19,9 +19,12 @@ def write_table(name,items):
 
 meta=read(Path('hard/meta.json'))
 assert not meta['smoke']
-text=['# AdaMCF 第二阶段 GPU 实验', '',
+assert meta['pruning_schedule']=='uniform'
+quota_rows=[dict(period=j,planned=(1064*j+50)//100-(1064*(j-1)+50)//100,
+                 cumulative=(1064*j+50)//100) for j in range(1,101)]
+text=['# AdaMCF 第二阶段 GPU 实验 · 均匀剪枝预算', '',
       f"训练版本 {meta['rev']}，随机种子 {meta['seed']}，模型 ResNet-110，数据集 CIFAR-100。",'',
-      '四条轨迹各执行 5 轮预热、100 轮剪枝和 100 轮微调。以下为独立测试集固定终点。', '',
+      '四组均采用累计均匀取整，每 25 期删除 266 组。固定等权指五个准则的融合权重。四条轨迹各执行 5 轮预热、100 轮剪枝和 100 轮微调。以下为独立测试集固定终点。', '',
       '|组别|剪后 Top-1|微调末轮 Top-1|卷积与全连接 MACs 降幅|参数降幅|删除组数|预算缺口|',
       '|---|---:|---:|---:|---:|---:|---:|']
 endpoints=[]
@@ -39,6 +42,12 @@ for a,label in zip(arms,labels):
     text.append(f"|{label}|{pr:.2f}|{ft:.2f}|{percent(macs)}|{percent(params)}|{f['selected']}|{f['shortfall']}|")
     events=rows(path/'diagnostics/zo.jsonl')
     assert all(r['match'] for r in events if r['event']=='commit')
+    commits=[r for r in events if r['event']=='commit']
+    assert len(commits)==100 and info['pruning_schedule']=='uniform'
+    for j,r in enumerate(commits):
+        count=len(r['selected'])
+        assert j==r['period'] and count==r['quota']==quota_rows[j]['planned'] and r['shortfall']==0
+        quota_rows[j][a]=count
     if a not in ('hard','soft'):
         continue
     paired=rows(path/'paired.jsonl')
@@ -52,6 +61,7 @@ for a,label in zip(arms,labels):
                 replacements=len(set(d['selected'])-set(base['selected'])),
                 alpha_l1=sum(abs(u-v) for u,v in zip(d['alpha'],base['alpha'])),
                 delta=d['mean']-base['mean']))
+write_table('quotas.csv',quota_rows)
 write_table('endpoints.csv',endpoints)
 write_table('decisions.csv',periods)
 text.extend(['','## 同状态方向诊断','',
