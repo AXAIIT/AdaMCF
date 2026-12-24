@@ -112,12 +112,15 @@ def recovery(model,opt,steps,branches,held,p):
 
 
 def train():
-    train_data,search,held,val = split(seed)
+    train_data,search,held,val = split(args.split_seed)
     if smoke:
         train_data = tuple(t[:384] for t in train_data)
         val = tuple(t[:250] for t in val)
-    test_data = CIFAR100(root.parent/'data/cifar100',train=False,download=False)
-    test = tensors(test_data,np.arange(250 if smoke else 10000))
+    if args.validation_only:
+        test = val
+    else:
+        test_data = CIFAR100(root.parent/'data/cifar100',train=False,download=False)
+        test = tensors(test_data,np.arange(250 if smoke else 10000))
     pool,diagnostic = batches(search),batches(held)
     ckpt = base/'model/best_model.pth'
     state = torch.load(ckpt,map_location='cpu',weights_only=True)
@@ -133,7 +136,7 @@ def train():
         dampening=0.,weight_decay=1e-4,target_group_sparsity=.5,
         start_pruning_step=warm*n,pruning_periods=periods,pruning_steps=periods*n,
         pruning_schedule_mode='uniform',group_divisible=1,device='cuda',
-        alpha_scheduler_cfg=dict(diagnostic_dir='diagnostics',eval_drop_ratio=.7 if arm=='soft' else 0.,
+        alpha_scheduler_cfg=dict(lr=args.alpha_lr,diagnostic_dir='diagnostics',eval_drop_ratio=.7 if arm=='soft' else 0.,
             start_after_period=periods if arm=='uniform' else 0, warmup_updates=0,eval_batch_limit=4,
             eval_batch_grow_every=1,eps=.19 if smoke else .03,min_gap_std=1e6 if smoke else .2))
     if smoke:
@@ -150,7 +153,10 @@ def train():
     sch.arm, sch.seed, sch.probe_data = arm,seed,(model,criterion,pool,diagnostic)
     opt.alpha_scheduler=sch
     sched=torch.optim.lr_scheduler.CosineAnnealingLR(opt,T_max=warm+periods)
-    meta=dict(rev=os.environ['REV'],arm=arm,seed=seed,smoke=smoke,initial=initial,
+    assert sch.cfg.lr == args.alpha_lr
+    meta=dict(alpha_lr=sch.cfg.lr,split_seed=args.split_seed,
+        endpoint_split='validation' if args.validation_only else 'test',
+        batch_size=128,prune_lr=.01,finetune_lr=.001,rev=os.environ['REV'],arm=arm,seed=seed,smoke=smoke,initial=initial,
         epochs=[warm,periods,ft],checkpoint=digest(ckpt),model_source=digest(base/'model/model.py'),
         device=torch.cuda.get_device_name(),torch=torch.__version__,gpu=os.environ['CUDA_VISIBLE_DEVICES'],
         steps=n,pruning_schedule='uniform',lr_schedule='cosine',quotas=quotas,paired=arm in ('hard','soft'))
@@ -219,12 +225,15 @@ def train():
     for i in range(ft):
         tick=time.monotonic()
         net.train()
+        ft_total=torch.zeros((),device='cuda')
         for x,y in augment(train_data,epoch+1+i):
             optimizer.zero_grad()
-            criterion(net(x),y).backward()
+            loss=criterion(net(x),y)
+            ft_total+=loss.detach()*len(y)
+            loss.backward()
             optimizer.step()
         stats=evaluate(net,val)
-        log('epochs.jsonl',stage='finetune',epoch=i+1,lr=optimizer.param_groups[0]['lr'],
+        log('epochs.jsonl',stage='finetune',train_loss=ft_total.item()/len(train_data[1]),epoch=i+1,lr=optimizer.param_groups[0]['lr'],
             validation=stats,seconds=time.monotonic()-tick)
         scheduler.step()
         print('finetune',i+1,stats,flush=True)
@@ -238,7 +247,14 @@ if __name__=='__main__':
     parser.add_argument('arm',choices=['uniform','hard','soft','random'])
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--seed',type=int,default=42)
+    parser.add_argument('--alpha-lr',type=float,default=.02)
+    parser.add_argument('--split-seed',type=int)
+    parser.add_argument('--validation-only',action='store_true')
     args=parser.parse_args()
+    if args.split_seed is None:
+        args.split_seed=args.seed
+    if not 0 < args.alpha_lr < 1:
+        parser.error('alpha-lr must be in (0,1)')
     seed,arm,smoke=args.seed,args.arm,args.smoke
     random.seed(seed)
     np.random.seed(seed)
