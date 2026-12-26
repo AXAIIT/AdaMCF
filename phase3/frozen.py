@@ -37,12 +37,12 @@ def run(seed,arm):
    v=score(snap,'base',[])
    ref=json.loads((d/'epochs.jsonl').read_text().splitlines()[snap+4])['validation']['top1']
    assert abs(v-ref)<.05,(v,ref)
-   for i in [786,793,803,812,813]:
+   for i in [452,462,786,793,803,812,813]:
     if i not in used:score(snap,'single',[i],i)
    score(snap,'four',[786,793,803,812])
    for j in range(snap+1,min(snap+10,100)+1):
     pick=plans[j-1]
-    shared=[i for i in pick if 784<=i<816]
+    shared=[i for i in pick if (784<=i<816 or 448<=i<464)]
     if shared or (seed<=102 and j in [97,99]):
      score(j,'plan',pick)
      score(j,'only_shared',shared)

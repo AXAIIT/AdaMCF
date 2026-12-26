@@ -26,12 +26,19 @@ for seed in range(101,106):
     return [int(i) for i in z if i not in keep]
    u=order(np.full(5,.2,np.float32)); w=order(weights[j-1])
    assert set(ids)==set((u if arm=='uniform' else w)[:k])
-   shared=[i for i in ids if 784<=i<816]
-   if shared and j>80:swaps[f'{seed}_{j}']=[i for i in u if not 784<=i<816][:k]
+   shared=[i for i in ids if (784<=i<816 or 448<=i<464)]
+   if shared and j>80:swaps[f'{seed}_{j}']=[i for i in u if not (784<=i<816 or 448<=i<464)][:k]
    prev,cur=epochs[j+3:j+5]
    timeline.append([seed,arm,j,cur['lr'],prev['validation']['top1'],cur['validation']['top1'],cur['validation']['loss'],shared,ids,*weights[j-1]])
    if j<80:continue
-   for i in sorted(set(ids+[786,793,803,812,813])):
+   alt={}
+   if (seed,j) in [(101,81),(101,99),(102,97),(102,99)]:
+    for name,idx in [('mag',[0,1]),('trend',[2]),('fisher',[3]),('gw',[4]),('sens',[3,4])]:
+     a=weights[j-1].copy();a[idx]=.2
+     alt[name]=order(a)
+    for i in sorted(set([452] if j==81 else [793] if j==97 or seed==101 else [786,803,812])):
+     print(seed,arm,j,i,[(l.index(i)+1 if i in l else None) for l in [u,w,*alt.values()]])
+   for i in sorted(set(ids+[452,462,786,793,803,812,813])):
     if not free[i]:continue
     g=groups[i]
     out.append([seed,arm,j,i,i-g['start'],g['names'][0],int(i in ids),u.index(i)+1 if i in u else None,w.index(i)+1 if i in w else None,*[int(sum(b[free]<b[i]))+1 for b in X],*X[:,i]])
