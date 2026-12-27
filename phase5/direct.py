@@ -122,7 +122,7 @@ class Direct(LossGuidedAlphaScheduler):
         for key,sign,a,trial,k in proposals:
             self._record('candidate',key=key,sign=sign,alpha=a.tolist(),selected=trial.selected,
                          losses=pool[k].tolist() if k in pool else None,batch_indices=indices)
-        self._record('update',alpha=self.alpha.tolist(),step_l1=(self.alpha-before).abs().sum().item(),
+        self._record('update',clipped=False,alpha=self.alpha.tolist(),step_l1=(self.alpha-before).abs().sum().item(),
                      selected=post.selected,changed=selected!=base,forwards=len(todo)*len(indices))
         self._record('search',arm=self.arm,baseline=plan.selected,
                      ref_losses=audit_pool[base].tolist() if todo else None,
