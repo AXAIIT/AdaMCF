@@ -449,7 +449,7 @@ class HESSO(BaseHybridSparseOptimizer):
 
         proxy_name_map = {
             'L1': 'l1_avg_magnitude',
-            'L2': 'l2_avg_magnitude',
+            'L2': 'rms_magnitude' if 'rms_magnitude' in self._alpha_keys else 'l2_avg_magnitude',
             'Fisher': 'fisher',
             'GW': 'grad_weight_product',
             'Trend': 'cosine_similarity',

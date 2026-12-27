@@ -32,6 +32,8 @@ def calculate_importance_score(criteria, param_group, criteria_config=None):
             # 根据标准名称调用相应的计算函数
             if 'l2_magnitude' == cri_name:
                 importance_score_by_l2_magnitude(param_group)                # 计算基于 L2 范数参数幅值的重要性分数
+            elif 'rms_magnitude' == cri_name:
+                importance_score_by_l2_avg_magnitude(param_group, rms=True)
             elif 'l2_avg_magnitude' == cri_name:
                 importance_score_by_l2_avg_magnitude(param_group)            # 计算基于 L2 范数参数平均幅值的重要性分数
             elif 'l1_magnitude' in cri_name:

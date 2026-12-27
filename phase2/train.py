@@ -132,7 +132,11 @@ def train():
     oto=only_train_once.OTO(model=model,dummy_input=train_data[0][:1])
     warm,periods,ft = (1,3,1) if smoke else (5,100,100)
     n = (len(train_data[1])+127)//128
-    opt = oto.hesso(variant='sgd',lr=.01,first_momentum=.9,second_momentum=0.,
+    criteria = 'default'
+    if args.rms:
+        criteria = dict.fromkeys(('l1_avg_magnitude','rms_magnitude','cosine_similarity',
+                                  'fisher','grad_weight_product'),.2)
+    opt = oto.hesso(importance_score_criteria=criteria,variant='sgd',lr=.01,first_momentum=.9,second_momentum=0.,
         dampening=0.,weight_decay=1e-4,target_group_sparsity=.5,
         start_pruning_step=warm*n,pruning_periods=periods,pruning_steps=periods*n,
         pruning_schedule_mode='uniform',group_divisible=1,device='cuda',
@@ -154,7 +158,7 @@ def train():
     opt.alpha_scheduler=sch
     sched=torch.optim.lr_scheduler.CosineAnnealingLR(opt,T_max=warm+periods)
     assert sch.cfg.lr == args.alpha_lr
-    meta=dict(alpha_lr=sch.cfg.lr,split_seed=args.split_seed,
+    meta=dict(magnitude=sch.keys[1],alpha_lr=sch.cfg.lr,split_seed=args.split_seed,
         endpoint_split='validation' if args.validation_only else 'test',
         batch_size=128,prune_lr=.01,finetune_lr=.001,rev=os.environ['REV'],arm=arm,seed=seed,smoke=smoke,initial=initial,
         epochs=[warm,periods,ft],checkpoint=digest(ckpt),model_source=digest(base/'model/model.py'),
@@ -245,6 +249,7 @@ def train():
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('arm',choices=['uniform','hard','soft','random'])
+    parser.add_argument('--rms',action='store_true')
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--seed',type=int,default=42)
     parser.add_argument('--alpha-lr',type=float,default=.02)

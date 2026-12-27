@@ -40,7 +40,7 @@ def importance_score_by_l2_magnitude(param_group):
     # 并将结果存储在参数组字典的 'importance_scores' 下的 'magnitude' 键中
     param_group['importance_scores']['l2_magnitude'] = torch.sqrt(norm_group)
 
-def importance_score_by_l2_avg_magnitude(param_group):
+def importance_score_by_l2_avg_magnitude(param_group, *, rms=False):
     """
     计算参数组内所有参数（经过变换后）的 平均 L2 范数 作为重要性分数 (DHSPG 策略)。
     与 magnitude 类似，但最后会除以变换后结构单元的总大小。
@@ -78,6 +78,11 @@ def importance_score_by_l2_avg_magnitude(param_group):
     # 计算最终的 L2 范数 (累积平方和的平方根)，然后除以总大小 (group_sizes) 得到平均幅值
     # 使用 float() 确保是浮点数除法，添加 1e-6 是为了防止 group_sizes 为零导致除以零错误，提高数值稳定性
     # 将结果存储在参数组字典的 'importance_scores' 下的 'avg_magnitude' 键中
+    if rms:
+        if group_sizes <= 0:
+            raise ValueError("RMS requires a nonempty parameter group")
+        param_group['importance_scores']['rms_magnitude'] = torch.sqrt(norm_group / group_sizes)
+        return
     param_group['importance_scores']['l2_avg_magnitude'] = torch.sqrt(norm_group) / float(group_sizes + 1e-6)
 
 def importance_score_by_l2_magnitude_lora(param_group):
