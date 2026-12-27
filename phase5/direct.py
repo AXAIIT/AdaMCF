@@ -109,7 +109,8 @@ class Direct(LossGuidedAlphaScheduler):
         choices={'before':base,'actual':selected}
         if todo:
             for rule in ('E','F','G','H','guard2','plain15','vote2','guard0','gain'):
-                choices[rule]=choose(rule,pool if rule=='E' else audit_pool,base,self.shared)
+                options={q[-1]:pool[q[-1]] for q in proposals} if rule=='E' else audit_pool
+                choices[rule]=choose(rule,options,base,self.shared)
         else:
             choices.update(dict.fromkeys(('E','F','G','H','guard2','plain15','vote2','guard0','gain'),base))
         assert choices[self.arm]==selected

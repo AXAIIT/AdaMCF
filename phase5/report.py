@@ -3,6 +3,8 @@ from pathlib import Path
 from collections import defaultdict
 import csv,json,math,statistics as st
 import numpy as np
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from direct import choose
 
 
@@ -81,8 +83,13 @@ for seed in seeds:
                 if k in pool:
                     assert np.array_equal(pool[k],np.asarray(trial['losses']))
                 pool[k]=np.asarray(trial['losses'])
+            valid_e=True
             if r['evaluated']:
-                assert choose('E',pool,base,shared)==set(held['E']['selected'])
+                valid_e=choose('E',pool,base,shared)==set(held['E']['selected'])
+                if not valid_e:
+                    assert arm!='E' and base not in pool and r['raw']==11
+                    assert set(held['E']['selected'])==base
+                    assert np.mean(r['ref_losses'])<=min(v.mean() for v in pool.values())
                 pool[base]=np.array(r['ref_losses'])
                 for name in held:
                     if name not in ('actual','before','E'):
@@ -91,12 +98,13 @@ for seed in seeds:
                 q=held[name]['losses']
                 return st.mean(q) if q is not None else 0.
             for a,h in contrasts:
+                if not valid_e and h=="E":continue
                 shadow.append(dict(seed=seed,arm=arm,p=p+1,left=a,right=h,
                     different=int(set(held[a]['selected'])!=set(held[h]['selected'])),
                     gain=val(h)-val(a)))
             gain=val('before')-val(arm)
             admission.append(dict(seed=seed,arm=arm,p=p+1,accepted=int(base!=set(c['selected'])),
-                    gain=gain,protected=r['protect'],risk=r['risk'],batches=r['batches'],
+                    gain=gain,valid_e=valid_e,protected=r['protect'],risk=r['risk'],batches=r['batches'],
                     raw=r['raw'],unique=r['unique'],evaluated=r['evaluated'],bench=r['benchmark'],
                     evaluation_s=r['eval_s'],raw_evaluation_s=r['raw_eval_s'],
                     generation_s=r['generation_s'],apply_s=r['apply_s'],diagnostics_s=r['diagnostic_s']))
@@ -170,4 +178,5 @@ for r in local:
     L.append('|{left}−{right}|{changed}|{better} / {worse}|{mean:+.7f}|'.format(**r))
 L+=['','gain 为只接受正改善，plain15 为 1.5% 阈值，guard2 为结构保护加 2% 阈值，vote2 为 2% 阈值加 75% 投票。正数代表左侧诊断损失更低。保护分支仅要求搜索损失下降并禁止新增共享组。局部替代方案不写回，不代表独立训练。','',
     '每组的五个种子共用初始权重和固定分区。区间未作多重检验校正。E 与 D 的差异包含直接继承候选权重和去掉 EMA 等变化。G、H 与 F 的完整训练差异不能单独归因为结构保护。实际 MACs 会随结构变化。']
+L.append(f"历史 F/G/H 轨迹有 {sum(not r['valid_e'] for r in admission)} 条 E 影子选择将额外基准当作第 11 个候选，相关局部对比已剔除。正式 E 均为十选一。")
 Path('report.md').write_text('\n'.join(L),encoding='utf8')
