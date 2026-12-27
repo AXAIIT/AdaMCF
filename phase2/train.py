@@ -152,7 +152,12 @@ def train():
     if list(opt.active_num_redundant_groups) != quotas or opt.target_num_redundant_groups != total:
         raise ValueError("Expected cumulative uniform pruning quotas")
 
-    sch = Paired(opt._alpha_keys,device='cuda',cfg=opt.alpha_scheduler_cfg)
+    scheduler_class = Paired
+    if arm in ('E','F','G','H'):
+        from phase5.direct import Direct
+        assert args.rms
+        scheduler_class = Direct
+    sch = scheduler_class(opt._alpha_keys,device='cuda',cfg=opt.alpha_scheduler_cfg)
     sch.attach_backend(opt)
     sch.arm, sch.seed, sch.probe_data = arm,seed,(model,criterion,pool,diagnostic)
     opt.alpha_scheduler=sch
@@ -248,7 +253,7 @@ def train():
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
-    parser.add_argument('arm',choices=['uniform','hard','soft','random'])
+    parser.add_argument('arm',choices=['uniform','hard','soft','random','E','F','G','H'])
     parser.add_argument('--rms',action='store_true')
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--seed',type=int,default=42)

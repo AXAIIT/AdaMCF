@@ -292,6 +292,10 @@ class LossGuidedAlphaScheduler:
         cursor = getattr(self, '_eval_cursor', 0)
         indices = [(cursor + j) % len(pool) for j in range(count)]
         batches = [pool[j] for j in indices]
+        if hasattr(self, 'search'):
+            self.search(model, criterion, batches, indices, plan)
+            self._eval_cursor = cursor + count
+            return
         g = torch.zeros_like(before)
         for k, key in enumerate(self.keys):
             pair = []
