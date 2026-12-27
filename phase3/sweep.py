@@ -92,7 +92,7 @@ def audit(d,stage,seed,label,arm,lr,smoke):
         model_source=m['model_source'],rev=m['rev'])
 
 
-def batch(stage,jobs,smoke):
+def batch(stage,jobs,smoke,*,extra=(),reference=None):
     work=queue.Queue()
     outputs=[]
     for job in jobs:
@@ -113,6 +113,7 @@ def batch(stage,jobs,smoke):
                     OMP_NUM_THREADS='2',OPENBLAS_NUM_THREADS='1',PYTHONDONTWRITEBYTECODE='1')
                 cmd=[sys.executable,'-u',str(ROOT/'phase2/train.py'),arm,'--seed',str(seed),
                      '--split-seed','42','--alpha-lr',str(lr)]
+                cmd.extend(extra)
                 if smoke:
                     cmd.append('--smoke')
                 if stage=='dev':
@@ -141,7 +142,7 @@ def batch(stage,jobs,smoke):
             f.result()
     assert len(outputs)==len(jobs)
     assert len({(v['checkpoint'],v['model_source']) for v in outputs})==1
-    with np.load(BASE/'dev/42/hard_0.02/ids.npz') as ref:
+    with np.load(reference or BASE/'dev/42/hard_0.02/ids.npz') as ref:
         for seed,label,arm,lr in jobs:
             with np.load(BASE/stage/str(seed)/label/'ids.npz') as data:
                 assert all(np.array_equal(data[k],ref[k]) for k in ref.files)
