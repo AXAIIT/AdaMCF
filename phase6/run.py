@@ -84,17 +84,17 @@ def audit(d, arm, smoke):
             )
         unique.update(c["selected"])
         assert len(unique) == (2 * (p + 1) * total + count) // (2 * count)
-    return dict(
-        arm=arm,
-        pruned=f["pruned"]["top1"],
-        final=f["finetuned"]["top1"],
-        matched=count,
-        selected=len(unique),
-        changed=sum(r["changed"] for r in decisions),
-        seconds=sum(x["seconds"] for x in epochs),
-        decision_s=sum(r["decision_s"] for r in decisions),
-        forwards=sum(r["forwards"] for r in decisions),
-    )
+    return {
+        "arm": arm,
+        "pruned": f["pruned"]["top1"],
+        "final": f["finetuned"]["top1"],
+        "matched": count,
+        "selected": len(unique),
+        "changed": sum(r["changed"] for r in decisions),
+        "seconds": sum(x["seconds"] for x in epochs),
+        "decision_s": sum(r["decision_s"] for r in decisions),
+        "forwards": sum(r["forwards"] for r in decisions),
+    }
 
 
 def stage(smoke):
@@ -138,7 +138,7 @@ def stage(smoke):
                 PYTHONDONTWRITEBYTECODE="1",
             )
             tick = time.monotonic()
-            write(d / "command.json", dict(argv=cmd, gpu=gpu, started=now()))
+            write(d / "command.json", {"argv": cmd, "gpu": gpu, "started": now()})
             write(d / "status", "RUNNING")
             print(now(), d, "start", gpu, flush=True)
             try:
@@ -184,19 +184,19 @@ def main():
     assert REV and __debug__
     write(
         "protocol.json",
-        dict(
-            seed=seed,
-            split=42,
-            rev=REV,
-            order="FEADBC",
-            pools=spec,
-            search="fixed bank per period; first min CE across 4 rotating batches of 125; skip if one set",
-            primary="last test Top-1 after 100 FT epochs",
-            stage="P2",
-            epochs=[5, 100, 100],
-            budget="uniform 1064 / 2128",
-            started=now(),
-        ),
+        {
+            "seed": seed,
+            "split": 42,
+            "rev": REV,
+            "order": "FEADBC",
+            "pools": spec,
+            "search": "fixed bank per period; first min CE across 4 rotating batches of 125; skip if one set",
+            "primary": "last test Top-1 after 100 FT epochs",
+            "stage": "P2",
+            "epochs": [5, 100, 100],
+            "budget": "uniform 1064 / 2128",
+            "started": now(),
+        },
     )
     stop = threading.Event()
     t = threading.Thread(target=monitor, args=(stop, 30), daemon=True)

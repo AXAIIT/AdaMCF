@@ -92,7 +92,7 @@ class Bank(LossGuidedAlphaScheduler):
                 hcache[key] = self._evaluate(
                     model, criterion, [held[i] for i in ix], v, 0.0
                 ).tolist()
-            diagnostics[name] = dict(selected=v.selected, losses=hcache[key])
+            diagnostics[name] = {"selected": v.selected, "losses": hcache[key]}
         audit = stamp()
         shared = {
             i
@@ -111,7 +111,7 @@ class Bank(LossGuidedAlphaScheduler):
             prior_alpha=before.tolist(),
             shadow=shadow,
             choices={k: unique.index(ids[k]) for k in bank},
-            sets=[dict(ids=list(key), search=losses.get(key)) for key in unique],
+            sets=[{"ids": list(key), "search": losses.get(key)} for key in unique],
             search_idx=search_idx,
             held_idx=ix,
             held=diagnostics,
