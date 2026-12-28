@@ -35,7 +35,7 @@ def save(p, data):
             w.writerows(data)
 
 
-def report(stage):
+def report(stage, seed=101, groups=arms, collect=False):
     out = Path(stage + "_report")
     out.mkdir(exist_ok=True)
     pools = read(Path("protocol.json"))["pools"]["pools"]
@@ -48,8 +48,8 @@ def report(stage):
         "|组|完成轮数|最新验证 Top-1|剪后端点|微调端点|累计搜索前向|决策秒|",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
-    for a in arms:
-        d = Path(stage) / "101" / a
+    for a in groups:
+        d = Path(stage) / str(seed) / a
         es = rows(d / "epochs.jsonl")
         if not es:
             md.append(f"|{a}|0|—|—|—|—|—|")
@@ -174,6 +174,8 @@ def report(stage):
         md.append(
             f"|{a}|{len(es)}|{es[-1]['validation']['top1']:.2f}|{pr}|{ft}|{sums['forwards']}|{sums['decision_s']:.2f}|"
         )
+    if collect:
+        return curves, periods, paired, summary
     md += [
         "",
         "A 等权，B 单 GW，C 固定 random1，D 局部 10，E 压缩 16，F 完整 58。短程端点用验证集，正式端点用测试集。最新验证值可能来自不同轮次。",
