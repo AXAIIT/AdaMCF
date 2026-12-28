@@ -21,12 +21,17 @@ pools = spec["pools"]
 seed = 101
 
 
-def audit(d, arm, smoke):
+def audit(d, arm, smoke, seed=101, rev=REV):
     meta = read(d / "meta.json")
     f = read(d / "final.json")
     trace = rows(d / "diagnostics/zo.jsonl")
     count, total = (3, 304) if smoke else (100, 1064)
-    assert meta["seed"] == seed and meta["split_seed"] == 42 and meta["rev"] == REV
+    assert (
+        meta["seed"] == seed
+        and meta["split_seed"] == 42
+        and meta["rev"] == rev
+        and meta["arm"] == arm
+    )
     assert (
         meta["p2"]
         and meta["magnitude"] == "rms_magnitude"
@@ -97,23 +102,23 @@ def audit(d, arm, smoke):
     }
 
 
-def stage(smoke):
+def stage(smoke, jobs_to_run=None):
     stage = "smoke" if smoke else "full"
     q = queue.Queue()
-    for arm in "FEADBC":
-        q.put(arm)
+    for pair in jobs_to_run or [(101, a) for a in "FEADBC"]:
+        q.put(pair)
 
     def worker(gpu):
         while True:
             try:
-                arm = q.get_nowait()
+                seed, arm = q.get_nowait()
             except queue.Empty:
                 return
             d = Path(stage) / str(seed) / arm
             d.mkdir(parents=True, exist_ok=True)
             if (d / "status").exists():
                 assert read_status(d) == "PASSED"
-                audit(d, arm, smoke)
+                audit(d, arm, smoke, seed)
                 continue
             cmd = [
                 sys.executable,
@@ -151,7 +156,7 @@ def stage(smoke):
                         stderr=subprocess.STDOUT,
                         check=True,
                     )
-                result = audit(d, arm, smoke)
+                result = audit(d, arm, smoke, seed)
                 result.update(wall_s=time.monotonic() - tick, ended=now())
                 write(d / "audit.json", result)
                 write(d / "status", "PASSED")
@@ -164,16 +169,22 @@ def stage(smoke):
         jobs = [pool.submit(worker, i) for i in range(4)]
         for f in concurrent.futures.as_completed(jobs):
             f.result()
-    root = Path(stage) / str(seed)
+    if jobs_to_run:
+        return
+    check_pairing(Path(stage) / "101", smoke, "ABCDEF")
+    root = Path(stage) / "101"
+    write(stage + ".json", [read(root / arm / "audit.json") for arm in "ABCDEF"])
+
+
+def check_pairing(root, smoke, arms):
     ref = rows(root / "A/epochs.jsonl")[: 1 if smoke else 5]
-    for arm in "ABCDEF":
+    for arm in arms:
         d = root / arm
         with np.load(root / "A/ids.npz") as a, np.load(d / "ids.npz") as b:
             assert all(np.array_equal(a[k], b[k]) for k in a.files)
         for x, y in zip(ref, rows(d / "epochs.jsonl")):
             assert abs(x["train_loss"] - y["train_loss"]) < 1e-5
             assert x["validation"]["top1"] == y["validation"]["top1"]
-    write(stage + ".json", [read(root / arm / "audit.json") for arm in "ABCDEF"])
 
 
 def read_status(d):
