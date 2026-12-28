@@ -123,6 +123,9 @@ def train():
         test = tensors(test_data,np.arange(250 if smoke else 10000))
     pool,diagnostic = batches(search),batches(held)
     ckpt = base/'model/best_model.pth'
+    if args.p2:
+        ckpt = root/'experiments/adamcf_pretrain/public01/img_compatible.pth'
+        assert digest(ckpt)=='ac1b3f12dfc149e41e75635c0be8978bdb07d8273640279f717e69ff7cbfffea'
     state = torch.load(ckpt,map_location='cpu',weights_only=True)
     state = state.get('state_dict',state.get('model',state))
     model=resnet110(num_classes=100)
@@ -153,7 +156,12 @@ def train():
         raise ValueError("Expected cumulative uniform pruning quotas")
 
     scheduler_class = Paired
-    if arm in ('E','F','G','H'):
+    if args.p2:
+        from phase6.selector import Bank
+        opt.alpha_floor=0.0
+        opt.alpha_scheduler_cfg.min_gap_std=float(1e30)
+        scheduler_class=Bank
+    elif arm in ('E','F','G','H'):
         from phase5.direct import Direct
         assert args.rms
         scheduler_class = Direct
@@ -169,6 +177,11 @@ def train():
         epochs=[warm,periods,ft],checkpoint=digest(ckpt),model_source=digest(base/'model/model.py'),
         device=torch.cuda.get_device_name(),torch=torch.__version__,gpu=os.environ['CUDA_VISIBLE_DEVICES'],
         steps=n,pruning_schedule='uniform',lr_schedule='cosine',quotas=quotas,paired=arm in ('hard','soft'))
+    if args.p2:
+        meta.update(p2=True,mean=mean.flatten().tolist(),std=std.flatten().tolist(),
+                    pool=sch.rules(),initial_validation=evaluate(model,val))
+        if not smoke:
+            assert initial['params']==1736564 and initial['conv_linear_macs']==253155584
     Path('meta.json').write_text(json.dumps(meta,indent=2))
     for epoch in range(warm+periods):
         tick=time.monotonic()
@@ -185,7 +198,12 @@ def train():
             if opt.will_enter_new_period_on_next_step():
                 assert j==0 and p==opt.curr_pruning_period
                 sch.branches={}
+                if args.p2:
+                    from phase6.selector import stamp
+                    begin=stamp()
                 sch.update(model,criterion,pool,None)
+                if args.p2:
+                    sch._record('period_time',seconds=stamp()-begin)
                 if sch.branches:
                     assert torch.equal(sch.alpha,sch.branches[arm][0])
                     if p in (0,10,20,30,40,50,60,70,80):
@@ -253,7 +271,8 @@ def train():
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
-    parser.add_argument('arm',choices=['uniform','hard','soft','random','E','F','G','H'])
+    parser.add_argument('arm',choices=['uniform','hard','soft','random','A','B','C','D','E','F','G','H'])
+    parser.add_argument('--p2',action='store_true')
     parser.add_argument('--rms',action='store_true')
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--seed',type=int,default=42)
@@ -261,6 +280,11 @@ if __name__=='__main__':
     parser.add_argument('--split-seed',type=int)
     parser.add_argument('--validation-only',action='store_true')
     args=parser.parse_args()
+    if args.p2:
+        if args.arm not in 'ABCDEF' or not args.rms:
+            parser.error('P2 requires A-F and --rms')
+    elif args.arm in 'ABCD':
+        parser.error('A-D require --p2')
     if args.split_seed is None:
         args.split_seed=args.seed
     if not 0 < args.alpha_lr < 1:
@@ -275,6 +299,9 @@ if __name__=='__main__':
     torch.backends.cuda.matmul.allow_tf32=False
     mean=torch.tensor([.5071,.4867,.4408],device='cuda')[None,:,None,None]
     std=torch.tensor([.2675,.2565,.2761],device='cuda')[None,:,None,None]
+    if args.p2:
+        mean=torch.tensor([.4914,.4822,.4465],device='cuda')[None,:,None,None]
+        std=torch.tensor([.2023,.1994,.2010],device='cuda')[None,:,None,None]
     criterion=torch.nn.CrossEntropyLoss()
     Path('checkpoints').mkdir()
     Path('export').mkdir()

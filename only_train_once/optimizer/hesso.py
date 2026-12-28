@@ -259,7 +259,7 @@ class HESSO(BaseHybridSparseOptimizer):
         if alpha is None:
             scores = torch.cat(self.global_scores)
         else:
-            alpha = alpha.to(self.device, dtype=torch.float32).clamp_min(1e-8)
+            alpha = alpha.to(self.device, dtype=torch.float32).clamp_min(getattr(self, 'alpha_floor', 1e-8))
             weights = (alpha / alpha.sum()).tolist()
             scores = torch.cat([
                 sum(g['_raw_scores'][key] * w for key, w in zip(self._alpha_keys, weights))
@@ -388,7 +388,7 @@ class HESSO(BaseHybridSparseOptimizer):
         )
         # 归一化到单纯形（保险）
         with torch.no_grad():
-            alpha_vec = torch.clamp(alpha_vec, min=1e-8)
+            alpha_vec = torch.clamp(alpha_vec, min=getattr(self, 'alpha_floor', 1e-8))
             alpha_vec = alpha_vec / alpha_vec.sum()
 
         global_start_idx = 0
@@ -499,7 +499,7 @@ class HESSO(BaseHybridSparseOptimizer):
         """
         # 归一化 α 到单纯形
         alpha = alpha_vec.detach().to(self.device)
-        alpha = torch.clamp(alpha, min=1e-8)
+        alpha = torch.clamp(alpha, min=getattr(self, 'alpha_floor', 1e-8))
         alpha = alpha / alpha.sum()
 
         global_scores_new = []
