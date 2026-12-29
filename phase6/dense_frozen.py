@@ -57,7 +57,12 @@ def work(i):
         ].items()
     }
     m = model(ck.parent.parent if small else base, depth)
+    # Legacy Option A checkpoint predates BN counters. Snapshot loaded buffers too.
     m.load_state_dict(state, strict=True)
+    assert all(
+        k.endswith("num_batches_tracked") for k in set(m.state_dict()) - set(state)
+    )
+    state = {k: v.clone() for k, v in m.state_dict().items()}
     m.cuda().eval()
     out = Path(f"{depth}_{seed}")
     out.mkdir(exist_ok=True)
