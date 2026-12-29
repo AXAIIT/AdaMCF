@@ -322,3 +322,35 @@ print(
     sum(x["distinct"] for x in audit),
     sum(x["cache"] for x in audit),
 )
+# Factor contrasts, paired at fixed values of the other three inclusion flags.
+factor = []
+for source in ["A500", "A128", "A32", "Reuse"]:
+    for pool in ["mix33", "equal", "M5"]:
+        grid = {
+            (r["seed"], r["period"], tuple(sorted(omit[r["tag"]]))): r
+            for r in selected
+            if r["source"] == source and r["pool"] == pool
+        }
+        assert len(grid) == 800
+        for (seed, period, absent), r in grid.items():
+            for i in absent:
+                ref = grid[seed, period, tuple(k for k in absent if k != i)]
+                factor.append(
+                    {
+                        "source": source,
+                        "pool": pool,
+                        "seed": seed,
+                        "period": period,
+                        "added": names[53 + i],
+                        "base": r["tag"],
+                        "plus": ref["tag"],
+                        "held": ref["held"] - r["held"],
+                        "acc": ref["drop"] - r["drop"],
+                        "unique": ref["unique"] - r["unique"],
+                    }
+                )
+save("factor", factor)
+save(
+    "marginal",
+    summarize(factor, ["source", "pool", "added"], ["held", "acc", "unique"], True),
+)

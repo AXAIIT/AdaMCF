@@ -293,8 +293,8 @@ def shard(worker):
         assert sha(ck) == hist["checkpoint"] and sha(file) == hist["score_file"]
         with np.load(prev_dir / "scores.npz") as prior_data:
             assert np.array_equal(prior_data["ids"], ids)
-            for k in acts:
-                assert np.allclose(acts[k], prior_data[k])
+            for k, value in acts.items():
+                assert np.allclose(value, prior_data[k])
         for k, j in hist["plans"].items():
             assert list(cache)[plans[k]] == tuple(hist["results"][j]["ids"])
         previous = {tuple(z["ids"]): z["metrics"] for z in hist["results"]}
