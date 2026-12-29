@@ -271,7 +271,12 @@ def work(i):
             offsets=offs.cpu().numpy(),
             flip=flip.cpu().numpy(),
         )
-        budgets = [6 if small else 11, round(0.05 * count), round(0.10 * count)]
+        budgets = [
+            6 if small else 11,
+            round(0.05 * count),
+            round(0.10 * count),
+            round(0.20 * count),
+        ]
         cache = {}
         plans = []
         for tag, omit in tags.items():
@@ -335,7 +340,21 @@ def work(i):
 
         baseline = evaluate(())
         print(depth, seed, len(plans), len(cache), flush=True)
-        metrics = np.stack([evaluate(k) for k in cache])
+        prior = (
+            Path(
+                "/workspace/OTOv2_v2/experiments/adamcf_phase9/69115c07071183d47530a1244baf5e8b98e673ea/run"
+            )
+            / out
+        )
+        saved = {}
+        if (prior / "data.json").exists():
+            h = json.loads((prior / "data.json").read_bytes())
+            with np.load(prior / "scores.npz") as prev:
+                assert np.array_equal(prev["ids"], ids) and np.allclose(prev["z"], z)
+            assert np.allclose(h["baseline"], baseline) and h["checkpoint"] == sha(ck)
+            saved = {tuple(k): v for k, v in zip(h["sets"], h["metrics"])}
+            assert set(saved) <= set(cache)
+        metrics = np.stack([saved[k] if k in saved else evaluate(k) for k in cache])
         assert np.isfinite(metrics).all()
         for key in [
             next(iter(cache)),
