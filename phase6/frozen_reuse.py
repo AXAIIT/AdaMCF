@@ -245,6 +245,13 @@ def shard(worker):
                 "RAF": [0, 4],
                 "AG": [0, 1, 3],
                 "RA": [0, 3, 4],
+                "LAG": [1, 3],
+                "LAF": [1, 4],
+                "LRA": [3, 4],
+                "AFG": [0, 1],
+                "LA": [1, 3, 4],
+                "AF": [0, 1, 4],
+                "A": [0, 1, 3, 4],
             }
             for tag, omit in variants.items():
                 if variant in ("Cos", "Red", "Taylor", "Aug") and tag != "Q5":
@@ -276,6 +283,20 @@ def shard(worker):
             return a.tolist()
 
         dense = get([])
+        prev_dir = (
+            Path(
+                "/workspace/OTOv2_v2/experiments/adamcf_phase8/9002464642380f17924ee46489aa29f78fa4a537/run"
+            )
+            / dest
+        )
+        hist = json.loads((prev_dir / "data.json").read_bytes())
+        assert sha(ck) == hist["checkpoint"] and sha(file) == hist["score_file"]
+        with np.load(prev_dir / "scores.npz") as prior_data:
+            assert np.array_equal(prior_data["ids"], ids)
+            for k in acts:
+                assert np.allclose(acts[k], prior_data[k])
+        for k, j in hist["plans"].items():
+            assert list(cache)[plans[k]] == tuple(hist["results"][j]["ids"])
         previous = {tuple(z["ids"]): z["metrics"] for z in hist["results"]}
         assert np.allclose(dense, hist["baseline"], atol=1e-5)
         outcomes = [
