@@ -203,15 +203,17 @@ def shard(worker):
 
 
 def launch():
-    tasks = [
-        subprocess.Popen(
-            [sys.executable, "-u", __file__, str(i)],
-            stdout=open(f"gpu{i}.log", "w"),
-            stderr=subprocess.STDOUT,
-            env=dict(os.environ, CUDA_VISIBLE_DEVICES=str(i)),
-        )
-        for i in range(4)
-    ]
+    tasks = []
+    for i in range(4):
+        with open(f"gpu{i}.log", "w") as stream:
+            tasks.append(
+                subprocess.Popen(
+                    [sys.executable, "-u", __file__, str(i)],
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    env=dict(os.environ, CUDA_VISIBLE_DEVICES=str(i)),
+                )
+            )
     while True:
         codes = [t.poll() for t in tasks]
         n = len(list(Path().glob("*/ok")))
