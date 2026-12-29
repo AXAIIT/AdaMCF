@@ -22,6 +22,7 @@ def load(depth):
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
     torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     small = depth == 56
     blocks = 9 if small else 18
     ck = (
@@ -249,6 +250,7 @@ def check(m, c, x, y):
     torch.testing.assert_close(fa, fb, rtol=1e-9, atol=1e-8)
     assert (
         torch.isfinite(err).all()
+        and err.max() < 0.002
         and res["relative_l2"] < 1e-4
         and loss < 1e-4 * max(1, float(torch.nn.functional.cross_entropy(a, y)))
         and 100 * n / len(y) <= 0.05
