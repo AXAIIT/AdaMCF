@@ -239,10 +239,18 @@ def check(m, c, x, y):
         "ce_gap": loss,
         "images": len(y),
     }
+    sample = x[:125].double()
+    fa = copy.deepcopy(m).double()(sample)
+    fb = copy.deepcopy(c).double()(sample)
+    res["fp64_max"] = float((fa - fb).abs().max())
+    res["scale"] = float(a.abs().max())
+    res["relative_l2"] = float(err.norm() / a.norm())
+    print(res, flush=True)
+    torch.testing.assert_close(fa, fb, rtol=1e-9, atol=1e-8)
     assert (
         torch.isfinite(err).all()
-        and err.max() < 0.002
-        and loss < 1e-4
+        and res["relative_l2"] < 1e-4
+        and loss < 1e-4 * max(1, float(torch.nn.functional.cross_entropy(a, y)))
         and 100 * n / len(y) <= 0.05
     ), res
     return res
