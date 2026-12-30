@@ -4,13 +4,14 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase12"))
+import five
 import paper
 
 
 class Trial(paper.Paper):
-    five = True
     banks = five.banks
     refs = five.refs
+    five = True
 
     def config(self, smoke):
         return {
