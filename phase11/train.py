@@ -202,7 +202,11 @@ def main(depth, arm, smoke, paper=None):
         total = cfg["total"]
     steps = math.ceil(len(tr) / bs)
     weights = bank(depth, arm)
-    quotas = np.diff([(2 * j * total + P) // (2 * P) for j in range(P + 1)]).tolist()
+    quotas = (
+        np.diff([(2 * j * total + P) // (2 * P) for j in range(P + 1)]).tolist()
+        if P
+        else []
+    )
     wd = cfg["prune"]["weight_decay"]
     assert wd == (1e-4 if depth == 56 and not paper else 5e-4)
     dense = metrics(m, tx, ty, testbs)

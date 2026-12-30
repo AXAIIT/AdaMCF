@@ -120,7 +120,7 @@ if __name__ == "__main__":
     t.start()
     try:
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
-            list(pool.map(run, range(4)))
+            list(pool.map(run, range(2, 4) if "--refit-only" in sys.argv else range(4)))
         write("status", "PASSED")
     except BaseException:
         write("status", "FAILED")
