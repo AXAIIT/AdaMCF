@@ -13,7 +13,11 @@ base = Path(__file__).resolve().parent
 sys.path.insert(0, str(base.parent / "phase11"))
 from run import rows, write
 
-jobs = ["M", "H", "FT21", "FT66"]
+jobs = (
+    ["FT" + a for a in "ABCS"]
+    if "--controls" in sys.argv
+    else ["M", "H", "FT21", "FT66"]
+)
 
 
 def summary():

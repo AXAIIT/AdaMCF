@@ -15,6 +15,7 @@ archive = Path(
     "/workspace/OTOv2_v2/experiments/adamcf_phase11/a7a9986897ac382fbc594a23d9191081f136b12f/run/full/56"
 )
 jobs = {
+    **{"FT" + a: (a, 536) for a in "ABCS"},
     "M": ("G21", 643),
     "H": ("G21", 750),
     "FT21": ("G21", 536),
