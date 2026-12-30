@@ -9,6 +9,8 @@ from guard import authorize
 
 authorize()
 tag = "tight_" if "--tight" in sys.argv else ""
+if "--fine" in sys.argv:
+    tag = "tight_fine_"
 files = sorted((out / (tag + "frozen/measured")).glob("*.json"))
 assert len(files) == 15
 pairs = []
@@ -67,7 +69,7 @@ print(
     sum(x["checked"] for x in checks),
     max(x["max_err"] for x in checks),
 )
-for k in ["tight_N", "tight_M", "tight_L", "tight_R"] if tag else "GPTRML":
+for k in sorted({x["key"] for x in pairs}):
     for mode in ("path", "step", "ten", "finish"):
         sample = [
             x for x in pairs if x["mode"] == mode and x["key"] == k and x["t"] == 70

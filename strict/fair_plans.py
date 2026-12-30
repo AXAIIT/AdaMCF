@@ -27,6 +27,15 @@ if "--tight" in sys.argv:
         ("R", 51.25, 56.25),
     ]:
         point(tag + name, fx, px)
+if "--fine" in sys.argv:
+    tag = "tight_fine_"
+    for name, fx, px in [
+        ("U", 50.9, 56.25),
+        ("V", 50.85, 56.25),
+        ("W", 50.65, 56.25),
+        ("Y", 50.6, 56.2),
+    ]:
+        point(tag + name, fx, px)
 dest = out / (tag + "plans")
 dest.mkdir(exist_ok=True)
 freedom = []
