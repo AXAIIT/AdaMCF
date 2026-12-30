@@ -37,7 +37,17 @@ for r in read("results"):
                 else format(float(r[k]), ".3f" if k.startswith("tail") else ".2f")
             )
             + "</td>"
-            for k in "arm flops params pre best epoch last tail10 tail50".split()
+            for k in [
+                "arm",
+                "flops",
+                "params",
+                "pre",
+                "best",
+                "epoch",
+                "last",
+                "tail10",
+                "tail50",
+            ]
         )
         + "</tr>"
     )
