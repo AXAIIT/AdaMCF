@@ -162,7 +162,7 @@ def sizes(m, x):
     return {"params": sum(v.numel() for v in m.parameters()), "macs": sum(mac)}
 
 
-def main(depth, arm, smoke):
+def main(depth, arm, smoke, paper=None):
     from pretrain_origin import dataset
 
     start = tick()
@@ -173,7 +173,7 @@ def main(depth, arm, smoke):
     assert bs == (128 if depth == 56 else 64)
     val = ids["validation"]
     vx, vy = norm(x[val]), y[val]
-    testbs = cfg["evaluation"]["batch_size"]
+    testbs = 128 if paper else cfg["evaluation"]["batch_size"]
     if smoke:
         tx, ty = vx[:250], vy[:250]
     else:
@@ -189,15 +189,25 @@ def main(depth, arm, smoke):
         tr, full = tr[: 3 * bs], full[: 3 * bs]
     else:
         assert len(tr) == 40000 and len(full) == 50000
+    if paper:
+        tr = full
+        ids["train"] = tr.cpu().numpy()
     np.savez("ids.npz", **ids)
     warm, P, T = (1, 2, 1) if smoke else (5, 100, cfg["finetune"]["epochs"])
     total = count // 2 if not smoke else 2 * (6 if depth == 56 else 11)
+    if paper:
+        assert depth == 56
+        cfg = paper.config(smoke)
+        warm, P, T = cfg["warm"], cfg["periods"], cfg["finetune"]["epochs"]
+        total = cfg["total"]
     steps = math.ceil(len(tr) / bs)
     weights = bank(depth, arm)
     quotas = np.diff([(2 * j * total + P) // (2 * P) for j in range(P + 1)]).tolist()
     wd = cfg["prune"]["weight_decay"]
-    assert wd == (1e-4 if depth == 56 else 5e-4)
+    assert wd == (1e-4 if depth == 56 and not paper else 5e-4)
     dense = metrics(m, tx, ty, testbs)
+    if paper:
+        paper.initial(m, dense, smoke)
     save(
         "meta.json",
         {
@@ -218,9 +228,17 @@ def main(depth, arm, smoke):
         },
     )
     opt = torch.optim.SGD(
-        m.parameters(), lr=0.01, momentum=0.9, weight_decay=wd, foreach=True
+        m.parameters(),
+        lr=0.003 if paper else 0.01,
+        momentum=0.9,
+        weight_decay=wd,
+        foreach=True,
     )
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, warm + P)
+    sched = (
+        paper.schedule(opt, steps, warm, P)
+        if paper and P
+        else torch.optim.lr_scheduler.CosineAnnealingLR(opt, max(1, warm + P))
+    )
     used = set()
     lastids = set()
     for epoch in range(warm + P):
@@ -334,6 +352,8 @@ def main(depth, arm, smoke):
                 }
                 del virtual, evaluate
             opt.step()
+            if paper:
+                sched.step()
             if p >= 0:
                 # HESSO group shrinkage with zero-based within-period index.
                 with torch.no_grad():
@@ -359,7 +379,8 @@ def main(depth, arm, smoke):
             val=val_metrics,
             seconds=tick() - begin,
         )
-        sched.step()
+        if not paper:
+            sched.step()
         if epoch == warm - 1 or (p >= 0 and (p + 1) % 10 == 0):
             checkpoint(
                 f"checkpoints/epoch_{epoch + 1}.pt",
@@ -368,10 +389,14 @@ def main(depth, arm, smoke):
                 optimizer=opt.state_dict(),
                 scheduler=sched.state_dict(),
             )
+    if paper and not P:
+        used = paper.restore(m, arm)
     assert len(used) == total
     net, widths = compact(m, layers, used)
     verified = check(m, net, vx, vy)
     pruned = metrics(net, tx, ty, testbs)
+    if paper:
+        paper.sizes(net, pruned, arm, smoke)
     save(
         "pruned.json",
         {
@@ -388,21 +413,34 @@ def main(depth, arm, smoke):
     opt = torch.optim.SGD(
         net.parameters(), lr=0.01, momentum=0.9, weight_decay=5e-4, foreach=True
     )
+    if paper:
+        opt.param_groups[0]["lr"] = 0.03
+        ft_sched = paper.schedule(opt, math.ceil(len(full) / bs), 0, T)
     best = -1
     history = []
     for e in range(1, T + 1):
         begin = tick()
-        lr = next(lr for lo, hi, lr in cfg["finetune"]["lr_ranges"] if lo <= e <= hi)
+        lr = (
+            opt.param_groups[0]["lr"]
+            if paper
+            else next(
+                lr for lo, hi, lr in cfg["finetune"]["lr_ranges"] if lo <= e <= hi
+            )
+        )
         opt.param_groups[0]["lr"] = lr
         net.train()
-        xx, yy = augment(x, y, full, epoch + e, norm)
+        xx, yy = augment(x, y, full, 1000 + e if paper else epoch + e, norm)
         losses = torch.zeros((), device="cuda")
         for xb, yb in zip(xx.split(bs), yy.split(bs)):
             opt.zero_grad(set_to_none=True)
             loss = cross_entropy(net(xb), yb)
             loss.backward()
             opt.step()
+            if paper:
+                ft_sched.step()
             losses += loss.detach() * len(yb)
+        if paper:
+            assert ft_sched.last_epoch == e * math.ceil(len(full) / bs)
         test = metrics(net, tx, ty, testbs)
         history.append(test["top1"])
         log(
