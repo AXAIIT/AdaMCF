@@ -48,8 +48,12 @@ def resources(w):
     return np.array([p["flops"], p["params"]])
 
 
+def band(key):
+    return 0.0025 if str(key).startswith("tight_") else 0.005
+
+
 def within(w, key):
-    return bool((np.abs(resources(w) - TARGET[key]) <= DENSE * 0.005).all())
+    return bool((np.abs(resources(w) - TARGET[key]) <= DENSE * band(key)).all())
 
 
 def cost(x, outputs):
@@ -77,8 +81,8 @@ def pool(outputs, key):
     lower = np.maximum(8, start[:, 4] - 512)
     upper = np.minimum(256, start[:, 4] - 8)
     for j in range(2):
-        l = int(np.ceil(TARGET[key][j] - DENSE[j] * 0.005)) - basis[:, j]
-        h = int(np.floor(TARGET[key][j] + DENSE[j] * 0.005)) - basis[:, j]
+        l = int(np.ceil(TARGET[key][j] - DENSE[j] * band(key))) - basis[:, j]
+        h = int(np.floor(TARGET[key][j] + DENSE[j] * band(key))) - basis[:, j]
         if delta[j] == 0:
             upper[(l > 0) | (h < 0)] = -1
             continue
@@ -92,7 +96,7 @@ def pool(outputs, key):
     result = start[idx]
     result[:, 2] += t
     result[:, 4] -= t
-    assert np.all(abs(cost(result, outputs) - TARGET[key]) <= DENSE * 0.005)
+    assert np.all(abs(cost(result, outputs) - TARGET[key]) <= DENSE * band(key))
     return np.ascontiguousarray(result.T, dtype=np.int16)
 
 

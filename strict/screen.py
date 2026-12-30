@@ -141,11 +141,11 @@ def freedom(a, key, floor, masks, pat, detail):
 
 
 def run(pt):
-    f, p = pt
-    key = f"{f:g}_{p:g}"
+    f, p = pt[:2]
+    key = ("tight_" if len(pt) > 2 else "") + f"{f:g}_{p:g}"
     point(key, f, p)
     data = []
-    for floor in [0, 16]:
+    for floor in [0] if len(pt) > 2 else [0, 16]:
         for a in arms:
             r, _ = replay(a, key, floor)
             data.append(dict(F=f, P=p, **r))

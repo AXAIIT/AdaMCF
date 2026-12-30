@@ -1,6 +1,7 @@
 """Predeclare structure-selected targets. No use of diagnostic labels."""
 
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -16,11 +17,21 @@ for k, f, p in [
     ("L", 51, 56),
 ]:
     point(k, f, p)
-dest = out / "plans"
+tag = ""
+if "--tight" in sys.argv:
+    tag = "tight_"
+    for name, fx, px in [
+        ("N", 51, 56.25),
+        ("M", 50.75, 56.25),
+        ("L", 51, 56),
+        ("R", 51.25, 56.25),
+    ]:
+        point(tag + name, fx, px)
+dest = out / (tag + "plans")
 dest.mkdir(exist_ok=True)
 freedom = []
 summary = []
-targets = {k: v.tolist() for k, v in TARGET.items()}
+targets = {k: v.tolist() for k, v in TARGET.items() if k.startswith(tag)}
 for a in arms:
     ps, z, sets, weights = source(a)
     paths = {}
@@ -61,6 +72,6 @@ for a in arms:
                 rec["plans"].append(plan)
         (dest / f"{a}_{i}.json").write_text(json.dumps(rec))
     print(a, flush=True)
-save("selected", summary)
-save("freedom", freedom)
-(out / "targets.json").write_text(json.dumps(targets))
+save(tag + "selected", summary)
+save(tag + "freedom", freedom)
+(out / (tag + "targets.json")).write_text(json.dumps(targets))
