@@ -5,8 +5,9 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
-from guard import authorize, resources, widths, within
+from guard import TARGET, authorize, resources, widths, within
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase11"))
 from network import compact, mask, setup
@@ -25,6 +26,8 @@ def main():
     for file in sorted(Path("plans").glob("*.json"))[shard::4]:
         start = time.monotonic()
         rec = json.loads(file.read_bytes())
+        targets = rec.get("targets", {"G": TARGET["G"], "P": TARGET["P"]})
+        TARGET.update({k: np.array(v) for k, v in targets.items()})
         arm = rec["arm"]
         assert rec["checkpoint"] == sha
         i = rec["prefix"]
@@ -48,12 +51,12 @@ def main():
         labels = y[ix]
         unique = {(): 0}
         for p in rec["plans"]:
-            for key in ["native", "raw", "G", "P"]:
+            for key in ["native", "raw", *targets]:
                 if p.get(key) is None:
                     continue
                 u = tuple(p[key])
                 assert not prefix.intersection(u) and len(set(u)) == len(u)
-                if p["mode"] != "step" and key in ["G", "P"]:
+                if p["mode"] not in ("step", "ten") and key in targets:
                     assert within(widths(prefix | set(u)), key)
                 p[key] = unique.setdefault(u, len(unique))
         measurements = []
@@ -80,8 +83,8 @@ def main():
                 }
             )
         checks = []
-        for key in ["G", "P"]:
-            for mode in ["step", "finish", "suffix"]:
+        for key in targets:
+            for mode in sorted({p["mode"] for p in rec["plans"]}):
                 group = [
                     p[key]
                     for p in rec["plans"]
