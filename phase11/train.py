@@ -65,8 +65,8 @@ def choose(z, w, layers, removed, q):
 
 
 @torch.no_grad()
-def score(m, layers, count, values, opt):
-    a = torch.zeros((5, count), device="cuda")
+def score(m, layers, count, values, opt, five=False):
+    a = torch.zeros((7 if five else 5, count), device="cuda")
     wd = opt.param_groups[0]["weight_decay"]
     for g in layers:
         n = g["size"]
@@ -88,9 +88,12 @@ def score(m, layers, count, values, opt):
                 sum(values[k] for k in g["acts"]),
                 w.new_full((n,), len(g["acts"])),
                 (w * grad).abs().sum(1),
+                *([w.square().sum(1), grad.square().sum(1)] if five else []),
             ]
         )
     z = torch.stack([a[0] / a[1], (a[2] / a[3]).sqrt(), a[4]])
+    if five:
+        z = torch.stack([z[0], (a[5] / a[1]).sqrt(), z[1], a[6], z[2]])
     return (z / (z.norm(dim=1, keepdim=True) + 1e-8)).cpu().numpy()
 
 
@@ -189,7 +192,8 @@ def main(depth, arm, smoke, paper=None):
         tr, full = tr[: 3 * bs], full[: 3 * bs]
     else:
         assert len(tr) == 40000 and len(full) == 50000
-    if paper:
+    five = getattr(paper, "five", False)
+    if paper and not five:
         tr = full
         ids["train"] = tr.cpu().numpy()
     np.savez("ids.npz", **ids)
@@ -201,14 +205,14 @@ def main(depth, arm, smoke, paper=None):
         warm, P, T = cfg["warm"], cfg["periods"], cfg["finetune"]["epochs"]
         total = cfg["total"]
     steps = math.ceil(len(tr) / bs)
-    weights = bank(depth, arm)
+    weights = paper.banks[arm] if five else bank(depth, arm)
     quotas = (
         np.diff([(2 * j * total + P) // (2 * P) for j in range(P + 1)]).tolist()
         if P
         else []
     )
     wd = cfg["prune"]["weight_decay"]
-    assert wd == (1e-4 if depth == 56 and not paper else 5e-4)
+    assert wd == (1e-4 if depth == 56 and (not paper or five) else 5e-4)
     dense = metrics(m, tx, ty, testbs)
     if paper:
         paper.initial(m, dense, smoke)
@@ -233,14 +237,14 @@ def main(depth, arm, smoke, paper=None):
     )
     opt = torch.optim.SGD(
         m.parameters(),
-        lr=0.003 if paper else 0.01,
+        lr=0.003 if paper and not five else 0.01,
         momentum=0.9,
         weight_decay=wd,
         foreach=True,
     )
     sched = (
         paper.schedule(opt, steps, warm, P)
-        if paper and P
+        if paper and P and not five
         else torch.optim.lr_scheduler.CosineAnnealingLR(opt, max(1, warm + P))
     )
     used = set()
@@ -263,7 +267,7 @@ def main(depth, arm, smoke, paper=None):
                 for h in hs:
                     h.remove()
                 begin_score = tick()
-                z = score(m, layers, count, vals, opt)
+                z = score(m, layers, count, vals, opt, five)
                 t = tick()
                 q = quotas[p]
                 plans = [choose(z, w, layers, used, q) for w in weights]
@@ -290,10 +294,14 @@ def main(depth, arm, smoke, paper=None):
                 picked = plans[ix]
                 decided = tick()
                 # Also evaluate the fixed reference and equal on the current trajectory.
-                refs = {
-                    a: choose(z, bank(depth, a)[0], layers, used, q)
-                    for a in ["A", "B", "C"]
-                }
+                refs = (
+                    {a: choose(z, w, layers, used, q) for a, w in paper.refs.items()}
+                    if five
+                    else {
+                        a: choose(z, bank(depth, a)[0], layers, used, q)
+                        for a in ["A", "B", "C"]
+                    }
+                )
                 allplans = list(dict.fromkeys([*unique, *refs.values()]))
                 diag = {k: evaluate(k, "diagnostic") for k in [(), *allplans]}
                 if not cost:
@@ -356,7 +364,7 @@ def main(depth, arm, smoke, paper=None):
                 }
                 del virtual, evaluate
             opt.step()
-            if paper:
+            if paper and not five:
                 sched.step()
             if p >= 0:
                 # HESSO group shrinkage with zero-based within-period index.
@@ -383,7 +391,7 @@ def main(depth, arm, smoke, paper=None):
             val=val_metrics,
             seconds=tick() - begin,
         )
-        if not paper:
+        if not paper or five:
             sched.step()
         if epoch == warm - 1 or (p >= 0 and (p + 1) % 10 == 0):
             checkpoint(

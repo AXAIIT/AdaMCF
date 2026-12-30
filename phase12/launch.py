@@ -20,6 +20,11 @@ jobs = (
 )
 
 
+five = "--five" in sys.argv
+if five:
+    jobs = ["A5", "C5", "S5", "D5"]
+
+
 def summary():
     data = {}
     for job in jobs:
@@ -81,7 +86,16 @@ def run(gpu):
         try:
             with (d / "console.log").open("w") as f:
                 subprocess.run(
-                    [sys.executable, "-u", str(base / "paper.py"), job]
+                    [
+                        sys.executable,
+                        "-u",
+                        str(
+                            base.parent / "phase13" / "trial.py"
+                            if five
+                            else base / "paper.py"
+                        ),
+                        job,
+                    ]
                     + (["smoke"] if mode == "smoke" else []),
                     cwd=d,
                     stdout=f,
@@ -98,7 +112,13 @@ def run(gpu):
             ps = rows(d / "periods.jsonl")
             ft = [x for x in es if x["stage"] == "ft"]
             assert len(ps) == (
-                0 if job.startswith("FT") else 2 if mode == "smoke" else 150
+                0
+                if job.startswith("FT")
+                else 2
+                if mode == "smoke"
+                else 100
+                if five
+                else 150
             )
             assert all(r["verified"] for r in ps)
             assert len(ft) == (1 if mode == "smoke" else 300)
