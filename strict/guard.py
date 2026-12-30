@@ -121,14 +121,20 @@ def ranked(used, scores):
     return ids[free[ids]]
 
 
-def repair(used, scores, q, key, available=None):
+def repair(used, scores, q, key, available=None, *, restricted=False):
     """Fix shared bits. Top-q by score, minimize replacements then score sum."""
     ids = ranked(used, scores)
     raw = ids[:q]
     w = widths(used)
     x = aggregate(w)
     rem = x - np.histogram(raw, bins=EDGES)[0]
-    if possible(widths(used | set(raw)), key):
+    if restricted and available is None:
+        raise ValueError("restricted pool missing")
+    if (
+        (available <= rem).all(axis=1).any()
+        if restricted
+        else possible(widths(used | set(raw)), key)
+    ):
         return tuple(sorted(map(int, raw))), 0
     if available is None:
         available = possible(w, key, True)
