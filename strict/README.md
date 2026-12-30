@@ -13,3 +13,11 @@
 1. validate.py 生成逐期检查及真实检查点与补掩码的候选清单。cumulative.py 生成连续回放清单与历史得分下的结构多样性。floors.py 生成跨阶段首块下限敏感性清单。
 2. 每套任务都在独立空远程目录运行。依次将根目录、cumulative、floors 的状态 JSON 单独放入各自 plans 目录。保留代码目录相对布局和原 checkpoint，只调用 strict/launch.py --strict-offline。服务器端使用四卡冻结前向。不得调起 phase11 或 phase12 的训练入口。
 3. 三轮 measured 目录与 status 分别存入 strict56_results 下的 frozen、pathcheck、floorcheck。执行 analyze.py 和 endpoints.py 并传入同一标志。评估所有阶段均只使用已有日志与检查点，不应用于正式训练。补掩码状态不能代替对应训练轮的真实权重。
+
+## 公共预算搜索
+
+本节仍需事先告知用户，限独立工作树和冻结实验。以 strict/ 下的 grid.py、screen.py、tight.py、refine.py 顺序执行，各脚本均传 --strict-offline。输出目录 ../fair56。初筛以单次换组最大成本变化为保守下界。紧容差复用宽容差下界，只会多保留待测点。
+
+fair_plans.py 依次用默认、追加 --tight 和追加 --fine 生成三套清单。每轮都使用同一版本代码，按前文的独立目录规则分别运行 launch.py，只传入对应的 plans、tight_plans、tight_fine_plans 清单。在 ../fair56 下分别同步至 frozen、tight_frozen、tight_fine_frozen。对 fair_eval.py 采用对应三组参数，再执行 fair_summary.py、fair_report.py。每条入口都须先传 --strict-offline。
+
+网格代码 T、R、M、L 与对照 G、P 对应宽容差，tight_ 前缀代表窄容差，tight_fine_ 为局部细化。具体数值见 overview.csv。按最大终点变化、最大调整期数、终点变化总量依次筛选，冻结结果仅作探索性评估。调整后的历史分数不会自动更新，不能据此推断正式训练排名。
