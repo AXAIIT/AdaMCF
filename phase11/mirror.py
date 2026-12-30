@@ -3,6 +3,7 @@
 import csv
 import datetime
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -192,6 +193,9 @@ def summarize():
 
 def sync():
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host]
+
+    if address := os.environ.get("ADAMCF_SSH_BIND"):
+        cmd[1:1]=["-b",address]
 
     def fetch(full):
         path = dest / ("results.tgz" if full else "progress.tgz")
