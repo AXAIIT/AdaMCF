@@ -200,6 +200,52 @@ document.onchange=()=>draw();c.onpointermove=e=>{let a=+el('range').value-1;draw
     "DATA", json.dumps(series)
 )
 (out / "report.html").write_text(page, encoding="utf8")
+
+shifts = []
+for s in seeds:
+    for a in arms:
+        path = (
+            out / "full" / s if s != "42" else out.parent / "live56_results/full"
+        ) / a
+        records = list(
+            map(json.loads, (path / "periods.jsonl").read_bytes().splitlines())
+        )
+        for r in records:
+            raw = set(r["sets"][r["raw_map"][r["native"]]]["ids"])
+            chosen = set(r["chosen"])
+            for side, items in (("added", chosen - raw), ("deferred", raw - chosen)):
+                for gid in sorted(items):
+                    shifts.append(
+                        {
+                            "seed": s,
+                            "arm": a,
+                            "period": r["period"],
+                            "side": side,
+                            "gid": gid,
+                            "stage": 1 + sum(gid >= k for k in [144, 432, 1008]),
+                            "delta_ce": r["delta_ce"],
+                        }
+                    )
+save("shifts", shifts)
+
+
+def moved(s, a, side):
+    data = [x for x in shifts if x["seed"] == s and x["arm"] == a and x["side"] == side]
+    return " / ".join(str(sum(x["stage"] == j for x in data)) for j in range(1, 5))
+
+
+note = table(
+    "当期最终决策相对当期无约束赢家的改动",
+    "种子 方法 新增删除 暂缓删除",
+    [
+        [s, a, moved(s, a, "added"), moved(s, a, "deferred")]
+        for s in seeds
+        for a in arms
+    ],
+)
+note += "<p>各列依次为第一、二、三阶段内部组与共享组的事件次数，重复暂缓可重复计数。A 的 168 次新增删除中 167 次来自第一阶段。受控 A 的结果包含预算修正贡献。事件表的 delta_ce 为该期整个集合的差值，不能按事件累加。</p>"
+page = page.replace("<script>", note + "<script>")
+(out / "report.html").write_text(page, encoding="utf8")
 with ZipFile(out / "paired56.zip", "w", 8) as z:
     for p in [
         out / "report.html",
