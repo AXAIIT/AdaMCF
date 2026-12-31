@@ -52,6 +52,17 @@ trials = {k: Path("refit/full") / ("FT" + k) for k in "ABCS"}
 trials.update(G21=p12 / "FT21", G66=p12 / "FT66")
 if "--three" not in sys.argv:
     trials.update({k: Path("five/full") / k for k in ["A5", "C5", "S5", "D5"]})
+natural = "--natural" in sys.argv
+if natural:
+    from cost56 import profile
+
+    trials = {"G21": p12 / "FT21"}
+    for assignment in sorted(Path(".").glob("*/assignments.json")):
+        for arm, n in json.loads(assignment.read_bytes()).items():
+            key = f"{arm}-{n}"
+            assert key not in trials
+            trials[key] = assignment.parent / "full" / arm
+    assert {k[0] for k in trials} == set("ABCSG")
 summary = []
 curves = []
 pairs = []
@@ -61,7 +72,18 @@ candidates = []
 acc = {}
 warm = rows(p11 / "G21", "epochs")[:5]
 for k, d in trials.items():
-    src = d if k.endswith("5") else p11 / k
+    src = d if (k != "G21" if natural else k.endswith("5")) else p11 / k
+    n = int(k.split("-")[1]) if natural and k != "G21" else 536
+    extra = {}
+    if natural:
+        cfg = read(src, "meta")["config"]
+        rate = cfg.get("group_rate", 0.5)
+        assert int(rate * 1072) == n
+        assert (
+            read(src, "meta")["weights"]
+            == read(p11 / k.split("-")[0], "meta")["weights"]
+        )
+        extra = dict(groups=n, rate=rate, actual=n / 1072)
     pr = read(d, "pruned")
     orig = read(src, "pruned")
     meta = read(src, "meta")
@@ -76,7 +98,7 @@ for k, d in trials.items():
         pr["selected"] == orig["selected"]
         and pr["pruned"]["top1"] == orig["pruned"]["top1"]
     )
-    assert len(pr["selected"]) == 536 and pr["check"]["different"] == 0
+    assert len(pr["selected"]) == n and pr["check"]["different"] == 0
     with np.load(src / "ids.npz") as u, np.load(p11 / "G21/ids.npz") as v:
         assert all(np.array_equal(u[a], v[a]) for a in v.files)
     for a, b in zip(rows(src, "epochs")[:5], warm):
@@ -109,6 +131,17 @@ for k, d in trials.items():
     )
     th = read(d, "thop")
     assert th["dense"] == {"flops": 255231232, "params": 853018}
+    if natural:
+        widths = list(map(len, pr["widths"]))
+        costs = profile(widths)
+        assert all(costs[key] == v for key, v in th["compact"].items())
+        extra.update(
+            compact_F=costs.pop("flops"),
+            compact_P=costs.pop("params"),
+            widths=str(widths),
+            **costs,
+        )
+        extra.update(delta_pp=th["flops_cut"] - read(p12 / "FT21", "thop")["flops_cut"])
     ps = rows(src, "periods")
     assert len(ps) == 100
     weights = meta["weights"]
@@ -116,7 +149,7 @@ for k, d in trials.items():
     prev = None
     for i, r in enumerate(ps):
         q = r["quota"]
-        assert r["verified"] and r["period"] == i + 1 and q in (5, 6)
+        assert r["verified"] and r["period"] == i + 1 and q in (n // 100, n // 100 + 1)
         with np.load(src / f"scores/{i:03d}.npz") as score:
             z = score["z"]
             assert sorted(used) == sorted(score["used"].tolist())
@@ -142,7 +175,7 @@ for k, d in trials.items():
         assert r["chosen"] == plans[j]["ids"] and r["alpha"] == weights[j]
         held = mean(plans[j]["held"])
         used.update(r["chosen"])
-        assert len(used) == ((i + 1) * 536 + 50) // 100
+        assert len(used) == ((i + 1) * n + 50) // 100
         periods.append(
             {
                 "arm": k,
@@ -179,6 +212,7 @@ for k, d in trials.items():
     summary.append(
         dict(
             arm=k,
+            **extra,
             flops=th["flops_cut"],
             params=th["params_cut"],
             pre=pr["pruned"]["top1"],

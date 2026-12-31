@@ -64,4 +64,29 @@ for(let n of ids){let color=colors[names.indexOf(n)];g.strokeStyle=color;g.lineW
 document.onchange=()=>draw();c.onpointermove=e=>{let a=+el('range').value-1;draw(Math.round(a+(299-a)*(e.offsetX/c.clientWidth*2000-150)/1800))};draw()</script></html>""".replace(
     "DATA", json.dumps(data)
 )
+if any("-" in arm for arm in data):
+    page = (
+        page.replace("充分微调后的融合对照", "自然剪枝 · FLOPs 对齐")
+        .replace(
+            "均匀删除 536 组",
+            "各方法均匀剪枝 100 期，名称后缀为删除组数，G21 沿用 536 组",
+        )
+        .replace(
+            "G21 与 G66 在三准则三角网格搜索。五准则的 A5、C5、S5、D5 分别对应等权、预选固定、动态单准则和 21 候选搜索。",
+            "G21 在三准则三角网格搜索。勾选的默认组合按 FLOPs 最接近 G21 选取，偏差须另查表格。",
+        )
+    )
+    closest = [
+        min(
+            (row for row in read("results") if row["arm"].startswith(k)),
+            key=lambda row: abs(float(row["delta_pp"])),
+        )["arm"]
+        for k in "ABCSG"
+    ]
+    page = page.replace("['G21','C','S','D5','C5','S5']", json.dumps(closest)).replace(
+        "'#11223f']",
+        "'#11223f',...Array.from({length:naturalCount},(_,i)=>'hsl('+((i*139)%360)+' 60% 38%)')]".replace(
+            "naturalCount", str(len(data))
+        ),
+    )
 Path("curves.html").write_text(page, encoding="utf8")
