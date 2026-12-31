@@ -193,7 +193,10 @@ def main(depth, arm, smoke, paper=None):
     else:
         assert len(tr) == 40000 and len(full) == 50000
     five = getattr(paper, "five", False)
-    if paper and not five:
+    paper_prune = (
+        paper is not None and not five and not getattr(paper, "natural", False)
+    )
+    if paper_prune:
         tr = full
         ids["train"] = tr.cpu().numpy()
     np.savez("ids.npz", **ids)
@@ -212,7 +215,7 @@ def main(depth, arm, smoke, paper=None):
         else []
     )
     wd = cfg["prune"]["weight_decay"]
-    assert wd == (1e-4 if depth == 56 and (not paper or five) else 5e-4)
+    assert wd == (1e-4 if depth == 56 and not paper_prune else 5e-4)
     dense = metrics(m, tx, ty, testbs)
     if paper:
         paper.initial(m, dense, smoke)
@@ -237,14 +240,14 @@ def main(depth, arm, smoke, paper=None):
     )
     opt = torch.optim.SGD(
         m.parameters(),
-        lr=0.003 if paper and not five else 0.01,
+        lr=0.003 if paper_prune else 0.01,
         momentum=0.9,
         weight_decay=wd,
         foreach=True,
     )
     sched = (
         paper.schedule(opt, steps, warm, P)
-        if paper and P and not five
+        if paper_prune and P
         else torch.optim.lr_scheduler.CosineAnnealingLR(opt, max(1, warm + P))
     )
     used = set()
@@ -364,7 +367,7 @@ def main(depth, arm, smoke, paper=None):
                 }
                 del virtual, evaluate
             opt.step()
-            if paper and not five:
+            if paper_prune:
                 sched.step()
             if p >= 0:
                 # HESSO group shrinkage with zero-based within-period index.
@@ -391,7 +394,7 @@ def main(depth, arm, smoke, paper=None):
             val=val_metrics,
             seconds=tick() - begin,
         )
-        if not paper or five:
+        if not paper_prune:
             sched.step()
         if epoch == warm - 1 or (p >= 0 and (p + 1) % 10 == 0):
             checkpoint(
