@@ -425,6 +425,8 @@ def main(depth, arm, smoke, paper=None):
     checkpoint(
         "checkpoints/pruned_initial.pt", model=net.state_dict(), selected=sorted(used)
     )
+    if hasattr(paper, "continue_refit") and not paper.continue_refit():
+        return
     opt = torch.optim.SGD(
         net.parameters(), lr=0.01, momentum=0.9, weight_decay=5e-4, foreach=True
     )
