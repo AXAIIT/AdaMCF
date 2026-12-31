@@ -10,7 +10,9 @@ from pathlib import Path
 import launch
 from trial import Trial, paper
 
-sizes = [491, 494, 497, 500]
+extra = os.environ.get("EXTRA_S") == "1"
+sizes = [496, 498, 499] if extra else [491, 494, 497, 500]
+devices = [0, 2, 3] if extra else [0, 1, 2, 3]
 target = 124723968
 
 
@@ -33,7 +35,7 @@ def supervise():
     processes = {}
     launch.write("status", "RUNNING")
     try:
-        for gpu, n in enumerate(sizes):
+        for gpu, n in zip(devices, sizes):
             d = Path("full") / str(n)
             d.mkdir(parents=True)
             launch.write(d / "status", "RUNNING")
