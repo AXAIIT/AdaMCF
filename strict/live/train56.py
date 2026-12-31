@@ -15,6 +15,7 @@ from torch.nn.functional import cross_entropy
 
 sys.path.insert(0, str(ROOT / "phase12"))
 sys.path.insert(0, str(ROOT / "phase11"))
+import train
 from network import check, compact, keep, mask, setup
 from paper import Paper
 from pretrain_origin import dataset
@@ -34,10 +35,40 @@ from train import (
 )
 
 
-def main(arm, smoke):
+def stratified(y, seed):
+    rng = np.random.default_rng(seed)
+    nc = len(set(y))
+    order = np.stack([rng.permutation(np.flatnonzero(y == k)) for k in range(nc)])
+    tr, search, diag, val = np.split(
+        order, [40000 // nc, 45000 // nc, 47500 // nc], axis=1
+    )
+
+    def chunks(a, n):
+        return np.stack([rng.permutation(v.flatten()) for v in np.split(a, n, axis=1)])
+
+    ids = {
+        "train": tr.flatten(),
+        "search": chunks(search, 10),
+        "diagnostic": chunks(diag, 5),
+        "validation": val.flatten(),
+    }
+    assert np.array_equal(
+        np.sort(np.concatenate([v.flatten() for v in ids.values()])), np.arange(50000)
+    )
+    return ids
+
+
+def main(arm, smoke, seed=42):
     assert arm in ARMS
     start = tick()
     m, layers, count, sha, x, y, ids, norm = setup(56)
+    assert seed in (0, 1, 2, 42, 123)
+    labels_cpu = y.cpu().numpy()
+    assert all(np.array_equal(ids[k], v) for k, v in stratified(labels_cpu, 42).items())
+    ids = stratified(labels_cpu, seed)
+    train.SEED = seed
+    torch.manual_seed(seed)
+    np.random.seed(seed)
     assert count == 1072
     bs = testbs = 128
     val = ids["validation"]
@@ -68,7 +99,7 @@ def main(arm, smoke):
     save(
         "meta.json",
         {
-            "seed": 42,
+            "seed": seed,
             "net": 56,
             "arm": arm,
             "smoke": smoke,
@@ -384,4 +415,8 @@ if __name__ == "__main__":
     require()
     Path("checkpoints").mkdir()
     Path("scores").mkdir()
-    main(sys.argv[2], "--smoke" in sys.argv)
+    main(
+        sys.argv[2],
+        "--smoke" in sys.argv,
+        int(sys.argv[sys.argv.index("--seed") + 1]) if "--seed" in sys.argv else 42,
+    )
