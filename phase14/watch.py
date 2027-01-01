@@ -22,6 +22,7 @@ args = [
     "192.168.209.203",
 ]
 announced = False
+reported = set()
 errors = 0
 while True:
     try:
@@ -44,7 +45,7 @@ while True:
                     args + ["cd " + root + " && tar czf - --exclude=epoch_*.pt *"],
                     stdout=f,
                     check=True,
-                    timeout=600,
+                    timeout=1800,
                 )
             with tarfile.open(archive) as tar:
                 tar.extractall(out, filter="data")
@@ -56,7 +57,23 @@ while True:
                 },
             )
             break
-        if (
+        if "--repeat" in sys.argv:
+            for suffix in ("G21", "CF", "SF", "CP", "SP"):
+                group = {k: v for k, v in data.items() if k.endswith("_" + suffix)}
+                if (
+                    suffix not in reported
+                    and len(group) == 4
+                    and all(
+                        v["mode"] == "full" and v["status"] == "PASSED"
+                        for v in group.values()
+                    )
+                ):
+                    print({k: (v["best"], v["deviation_pp"]) for k, v in group.items()})
+                    reported.add(suffix)
+            if not announced and any(v["status"] == "FAILED" for v in data.values()):
+                print("failed", [k for k, v in data.items() if v["status"] == "FAILED"])
+                announced = True
+        elif (
             not announced
             and data
             and (
