@@ -1,4 +1,4 @@
-"""S only, run after first batch. Four fixed quotas, one refit selected by FLOPs."""
+"""S only, run after first batch. Fixed quotas, one refit selected by measured resources."""
 
 import json
 import os
@@ -8,12 +8,17 @@ import time
 from pathlib import Path
 
 import launch
+from settings import PARAMS
 from trial import Trial, paper
 
 extra = os.environ.get("EXTRA_S") == "1"
 sizes = [496, 498, 499] if extra else [491, 494, 497, 500]
 devices = [0, 2, 3] if extra else [0, 1, 2, 3]
-target = 124723968
+target = 382362 if PARAMS else 124723968
+metric = "params" if PARAMS else "flops"
+if PARAMS:
+    sizes = [550, 553]
+    devices = [2, 3]
 
 
 def read(p):
@@ -60,7 +65,7 @@ def supervise():
             assert all(s in (0, None) for s in states), states
             if winner is None and all((d / "ready").exists() for d in processes):
                 values = {
-                    d: read(d / "thop.json")["compact"]["flops"] for d in processes
+                    d: read(d / "thop.json")["compact"][metric] for d in processes
                 }
                 winner = min(
                     values, key=lambda d: (abs(values[d] - target), int(d.name))
@@ -70,7 +75,7 @@ def supervise():
                     json.dumps(
                         {
                             "target": target,
-                            "flops": {d.name: v for d, v in values.items()},
+                            metric: {d.name: v for d, v in values.items()},
                             "winner": winner.name,
                         }
                     ),

@@ -88,7 +88,9 @@ def run(gpu):
                     check=True,
                     env=dict(
                         os.environ,
-                        CUDA_VISIBLE_DEVICES=str(gpu),
+                        CUDA_VISIBLE_DEVICES=str(
+                            gpu + int(os.getenv("DEVICE_OFFSET", "0"))
+                        ),
                         OMP_NUM_THREADS="2",
                         OPENBLAS_NUM_THREADS="1",
                     ),
