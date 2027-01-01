@@ -23,13 +23,17 @@ def load(p):
 
 r = read("results")
 ref = next(x for x in r if x["arm"] == "G21")
-target = int(ref["compact_F"])
+metric = ref.get("metric", "flops")
+target = int(ref["compact_P" if metric == "params" else "compact_F"])
 sweep = []
 for batch in ["first", "second", "extra"]:
     path = Path(batch)
     if not (path / "assignments.json").exists():
         continue
-    winner = load(path / "assignments.json")["S"]
+    jobs = load(path / "assignments.json")
+    if "S" not in jobs:
+        continue
+    winner = jobs["S"]
     values = {}
     for d in [path / "full/S", *sorted((path / "calibration").glob("*"))]:
         cfg = load(d / "meta.json")["config"]
@@ -38,8 +42,8 @@ for batch in ["first", "second", "extra"]:
         assert len(ps) == 100 and all(t["verified"] for t in ps)
         assert sum(t["quota"] for t in ps) == n
         th = load(d / "thop.json")
-        values[n] = th["compact"]["flops"]
-        gap = th["flops_cut"] - float(ref["flops"])
+        values[n] = th["compact"][metric]
+        gap = th[metric + "_cut"] - float(ref[metric])
         sweep.append(
             {
                 "batch": batch,
@@ -70,6 +74,7 @@ for arm in "ABCS":
                     "flops",
                     "params",
                     "compact_P",
+                    "compact_F",
                     "pre",
                     "best",
                     "last",

@@ -141,7 +141,11 @@ for k, d in trials.items():
             widths=str(widths),
             **costs,
         )
-        extra.update(delta_pp=th["flops_cut"] - read(p12 / "FT21", "thop")["flops_cut"])
+        metric = "params" if "--params" in sys.argv else "flops"
+        if k != "G21":
+            assert cfg.get("alignment", "flops") == metric
+        key = metric + "_cut"
+        extra.update(metric=metric, delta_pp=th[key] - read(p12 / "FT21", "thop")[key])
     ps = rows(src, "periods")
     assert len(ps) == 100
     weights = meta["weights"]

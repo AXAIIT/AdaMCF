@@ -89,4 +89,8 @@ if any("-" in arm for arm in data):
             "naturalCount", str(len(data))
         ),
     )
+if read("results")[0].get("metric") == "params":
+    page = page.replace("FLOPs 对齐", "参数量对齐").replace(
+        "按 FLOPs 最接近", "按参数量最接近"
+    )
 Path("curves.html").write_text(page, encoding="utf8")
