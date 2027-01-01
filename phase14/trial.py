@@ -4,7 +4,7 @@ import math
 import sys
 from pathlib import Path
 
-from settings import DEFAULT, RATES
+from settings import DEFAULT, PARAMS, RATES
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase12"))
 import paper
@@ -27,6 +27,7 @@ class Trial(paper.Paper):
         return {
             "job": self.job,
             "group_rate": rate,
+            "alignment": "params" if PARAMS else "flops",
             "warm": 1 if smoke else 5,
             "periods": 2 if smoke else 100,
             "total": 12 if smoke else self.n,

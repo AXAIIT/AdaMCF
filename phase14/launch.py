@@ -12,7 +12,7 @@ from pathlib import Path
 base = Path(__file__).resolve().parent
 sys.path.insert(0, str(base.parent / "phase11"))
 from run import rows, write
-from settings import parse
+from settings import PARAMS, parse
 
 assignments = parse()
 jobs = list(assignments)
@@ -43,8 +43,11 @@ def summary():
                 obj = json.loads((d / (key + ".json")).read_bytes())
                 data[job][key] = obj["pruned"] if key == "pruned" else obj
         if "thop" in data[job]:
-            data[job]["deviation_pp"] = data[job]["thop"]["flops_cut"] - 100 * (
-                1 - 124723968 / 255231232
+            metric = "params" if PARAMS else "flops"
+            target = 382362 / 853018 if PARAMS else 124723968 / 255231232
+            data[job]["metric"] = metric
+            data[job]["deviation_pp"] = data[job]["thop"][metric + "_cut"] - 100 * (
+                1 - target
             )
     write("summary.json", json.dumps(data, indent=2))
     with open("monitor.jsonl", "a") as out:
@@ -131,4 +134,3 @@ if __name__ == "__main__":
         stop.set()
         t.join()
         summary()
-
