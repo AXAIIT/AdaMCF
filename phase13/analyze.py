@@ -52,8 +52,38 @@ trials = {k: Path("refit/full") / ("FT" + k) for k in "ABCS"}
 trials.update(G21=p12 / "FT21", G66=p12 / "FT66")
 if "--three" not in sys.argv:
     trials.update({k: Path("five/full") / k for k in ["A5", "C5", "S5", "D5"]})
-natural = "--natural" in sys.argv
-if natural:
+repeat = "--repeat" in sys.argv
+natural = "--natural" in sys.argv or repeat
+seed = 42
+if repeat:
+    from cost56 import profile
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase14"))
+    from panels import configs
+
+    old = {
+        "G21": p12 / "FT21",
+        "CF": Path("../natural56_results/first/full/C"),
+        "SF": Path("../natural56_results/extra/full/S"),
+        "CP": Path("../params56_results/first/full/C"),
+        "SP": Path("../params56_results/second/full/S"),
+    }
+    seeds = [42] if "--reference" in sys.argv else [42, 0, 1, 2, 123]
+    trials = {
+        f"{i}_{tag}": old[tag] if i == 42 else Path("full") / f"{i}_{tag}"
+        for i in seeds
+        for tag in configs
+    }
+    assert len(
+        {
+            (
+                p11 / "G21/ids.npz" if i == 42 else trials[f"{i}_G21"] / "ids.npz"
+            ).read_bytes()
+            for i in seeds
+        }
+    ) == len(seeds)
+
+if natural and not repeat:
     from cost56 import profile
 
     trials = {"G21": p12 / "FT21"}
@@ -72,17 +102,25 @@ candidates = []
 acc = {}
 warm = rows(p11 / "G21", "epochs")[:5]
 for k, d in trials.items():
-    src = d if (k != "G21" if natural else k.endswith("5")) else p11 / k
-    n = int(k.split("-")[1]) if natural and k != "G21" else 536
+    base_arm = k.split("-")[0]
+    reference = p11 / "G21"
+    if repeat:
+        i, tag = k.split("_")
+        seed = int(i)
+        base_arm, align, n = configs[tag]
+        if seed != 42:
+            reference = trials[f"{seed}_G21"]
+        src = reference if tag == "G21" else d
+        warm = rows(reference, "epochs")[:5]
+    else:
+        src = d if (k != "G21" if natural else k.endswith("5")) else p11 / k
+        n = int(k.split("-")[1]) if natural and k != "G21" else 536
     extra = {}
     if natural:
         cfg = read(src, "meta")["config"]
         rate = cfg.get("group_rate", 0.5)
         assert int(rate * 1072) == n
-        assert (
-            read(src, "meta")["weights"]
-            == read(p11 / k.split("-")[0], "meta")["weights"]
-        )
+        assert read(src, "meta")["weights"] == read(p11 / base_arm, "meta")["weights"]
         extra = dict(groups=n, rate=rate, actual=n / 1072)
     pr = read(d, "pruned")
     orig = read(src, "pruned")
@@ -93,13 +131,13 @@ for k, d in trials.items():
         == read(d, "meta")["checkpoint"]
         == read(p11 / "G21", "meta")["checkpoint"]
     )
-    assert meta["seed"] == read(d, "meta")["seed"] == 42
+    assert meta["seed"] == read(d, "meta")["seed"] == seed
     assert (
         pr["selected"] == orig["selected"]
         and pr["pruned"]["top1"] == orig["pruned"]["top1"]
     )
     assert len(pr["selected"]) == n and pr["check"]["different"] == 0
-    with np.load(src / "ids.npz") as u, np.load(p11 / "G21/ids.npz") as v:
+    with np.load(src / "ids.npz") as u, np.load(reference / "ids.npz") as v:
         assert all(np.array_equal(u[a], v[a]) for a in v.files)
     for a, b in zip(rows(src, "epochs")[:5], warm):
         assert (
@@ -142,10 +180,24 @@ for k, d in trials.items():
             **costs,
         )
         metric = "params" if "--params" in sys.argv else "flops"
-        if k != "G21":
+        if repeat:
+            assert meta["arm"] == base_arm
+            assert (
+                rate
+                == {"G21": 0.5, "CF": 0.5215, "SF": 0.4655, "CP": 0.4907, "SP": 0.5159}[
+                    tag
+                ]
+            )
+            extra.update(seed=seed, tag=tag)
+            metric = "params" if align == "params" else "flops"
+        if base_arm != "G21":
             assert cfg.get("alignment", "flops") == metric
         key = metric + "_cut"
-        extra.update(metric=metric, delta_pp=th[key] - read(p12 / "FT21", "thop")[key])
+        extra.update(
+            metric=metric,
+            delta_pp=th[key]
+            - read(trials[f"{seed}_G21"] if repeat else p12 / "FT21", "thop")[key],
+        )
     ps = rows(src, "periods")
     assert len(ps) == 100
     weights = meta["weights"]
@@ -196,7 +248,7 @@ for k, d in trials.items():
             }
         )
         prev = j
-        if k in ("G21", "G66", "D5"):
+        if base_arm in ("G21", "G66", "D5"):
             singles = [p for w, p in zip(weights, plans) if max(w) == 1]
             other = {name: r["sets"][idx] for name, idx in r["references"].items()}
             other["single"] = min(singles, key=lambda p: sum(p["search"]))
@@ -235,11 +287,11 @@ for k, d in trials.items():
             },
         )
     )
-for a in ["G21", "G66", "D5"]:
+for a in [f"{i}_G21" for i in seeds] if repeat else ["G21", "G66", "D5"]:
     if a not in acc:
         continue
     for b, baseline in acc.items():
-        if b == a:
+        if b == a or (repeat and b.split("_")[0] != a.split("_")[0]):
             continue
         for l, h in [
             (1, 100),
