@@ -169,7 +169,7 @@ def main(depth, arm, smoke, paper=None):
     from pretrain_origin import dataset
 
     start = tick()
-    m, layers, count, sha, x, y, ids, norm = setup(depth)
+    m, layers, count, sha, x, y, ids, norm = setup(depth, SEED)
     cfg = json.loads(Path(__file__).with_name(f"v11_{depth}.json").read_bytes())
     assert cfg["version"] == "1.1"
     bs = cfg["common"]["batch_size"]

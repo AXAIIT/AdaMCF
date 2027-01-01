@@ -20,14 +20,16 @@ class Trial(paper.Paper):
     def config(self, smoke):
         rate = (
             RATES[self.job]
-            if self.n == DEFAULT[self.job]
+            if self.n == DEFAULT.get(self.job)
             else math.ceil(self.n * 10000 / 1072) / 10000
         )
         assert int(rate * 1072) == self.n
         return {
             "job": self.job,
             "group_rate": rate,
-            "alignment": "params" if PARAMS else "flops",
+            "alignment": "shared"
+            if self.job == "G21"
+            else ("params" if PARAMS else "flops"),
             "warm": 1 if smoke else 5,
             "periods": 2 if smoke else 100,
             "total": 12 if smoke else self.n,
@@ -56,4 +58,6 @@ if __name__ == "__main__":
     Path("checkpoints").mkdir()
     Path("scores").mkdir()
     job = sys.argv[1]
+    if "--seed" in sys.argv:
+        paper.train.SEED = int(sys.argv[sys.argv.index("--seed") + 1])
     paper.train.main(56, job, "--smoke" in sys.argv, Trial(job, int(sys.argv[2])))

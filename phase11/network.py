@@ -16,8 +16,7 @@ sys.path.insert(0, str(ROOT / "phase5"))
 from pretrain_origin import base, dataset, model, root, sha, ten
 
 
-def load(depth):
-    seed = 42
+def load(depth, seed=42):
     torch.manual_seed(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
@@ -179,10 +178,10 @@ def compact(model, layers, used):
     return m, widths
 
 
-def setup(depth):
-    m, layers, count, ck, mu, std = load(depth)
+def setup(depth, seed=42):
+    m, layers, count, ck, mu, std = load(depth, seed)
     data, y = dataset(ten=depth == 56, train=True)
-    rng = np.random.default_rng(42)
+    rng = np.random.default_rng(seed)
     nc = len(set(y))
     order = np.stack([rng.permutation(np.flatnonzero(y == k)) for k in range(nc)])
     tr, search, diag, val = np.split(
