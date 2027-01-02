@@ -165,7 +165,7 @@ def sizes(m, x):
     return {"params": sum(v.numel() for v in m.parameters()), "macs": sum(mac)}
 
 
-def main(depth, arm, smoke, paper=None):
+def main(depth, arm, smoke, paper=None, policy=None):
     from pretrain_origin import dataset
 
     start = tick()
@@ -209,6 +209,9 @@ def main(depth, arm, smoke, paper=None):
         total = cfg["total"]
     steps = math.ceil(len(tr) / bs)
     weights = paper.banks[arm] if five else bank(depth, arm)
+    if policy is not None:
+        weights = policy.weights(depth)
+        cfg["search_panel"] = policy.description()
     quotas = (
         np.diff([(2 * j * total + P) // (2 * P) for j in range(P + 1)]).tolist()
         if P
@@ -285,15 +288,21 @@ def main(depth, arm, smoke, paper=None):
                     ix = ids[subset][p % len(ids[subset])]
                     return probe(virtual, norm(x[ix]), y[ix])
 
-                cost = (
-                    {k: evaluate(k, "search") for k in unique}
-                    if len(unique) > 1
-                    else {}
-                )
-                ix = min(
-                    range(len(weights)),
-                    key=lambda i: sum(cost[plans[i]]) if cost else 0,
-                )
+                details = {}
+                if policy is not None:
+                    cost, ix, details = policy.search(
+                        m, virtual, layers, plans, unique, p, ids, x, y, norm
+                    )
+                else:
+                    cost = (
+                        {k: evaluate(k, "search") for k in unique}
+                        if len(unique) > 1
+                        else {}
+                    )
+                    ix = min(
+                        range(len(weights)),
+                        key=lambda i: sum(cost[plans[i]]) if cost else 0,
+                    )
                 picked = plans[ix]
                 decided = tick()
                 # Also evaluate the fixed reference and equal on the current trajectory.
@@ -307,6 +316,11 @@ def main(depth, arm, smoke, paper=None):
                 )
                 allplans = list(dict.fromkeys([*unique, *refs.values()]))
                 diag = {k: evaluate(k, "diagnostic") for k in [(), *allplans]}
+                if policy is not None:
+                    refs["equal2"] = choose(z, [0, 0.5, 0.5], layers, used, q)
+                    if refs["equal2"] not in diag:
+                        allplans.append(refs["equal2"])
+                        diag[refs["equal2"]] = evaluate(refs["equal2"], "diagnostic")
                 if not cost:
                     cost[picked] = evaluate(picked, "search")
                 diag_end = tick()
@@ -364,6 +378,7 @@ def main(depth, arm, smoke, paper=None):
                     "search_fw": 4 * len(unique) if len(unique) > 1 else 0,
                     "extra_fw": 4 * (1 + len(allplans) + (len(unique) == 1)),
                     "widths": [len(keep(g, used)) for g in layers],
+                    **details,
                 }
                 del virtual, evaluate
             opt.step()
