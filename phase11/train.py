@@ -208,8 +208,9 @@ def main(depth, arm, smoke, paper=None, policy=None):
         warm, P, T = cfg["warm"], cfg["periods"], cfg["finetune"]["epochs"]
         total = cfg["total"]
     steps = math.ceil(len(tr) / bs)
-    weights = paper.banks[arm] if five else bank(depth, arm)
-    if policy is not None:
+    if policy is None:
+        weights = paper.banks[arm] if five else bank(depth, arm)
+    else:
         weights = policy.weights(depth)
         cfg["search_panel"] = policy.description()
     quotas = (
