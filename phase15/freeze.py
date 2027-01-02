@@ -21,7 +21,7 @@ def read(p):
 @torch.no_grad()
 def run(depth, seed, tag, d, indices):
     train.SEED = seed
-    m, layers, count, sha, x, y, ids, norm = setup(depth, seed)
+    m, layers, _count, sha, x, y, ids, norm = setup(depth, seed)
     meta = read(d / "meta.json")
     assert sha == meta["checkpoint"] and meta["seed"] == seed and depth == meta["net"]
     with np.load(d / "ids.npz") as z:
@@ -92,23 +92,23 @@ def run(depth, seed, tag, d, indices):
             accuracies.append(
                 (logits.argmax(1) == labels).reshape(20, 500).sum(1).tolist()
             )
-        row = dict(
-            depth=depth,
-            seed=seed,
-            tag=tag,
-            period=i + 1,
-            quota=r["quota"],
-            source=str(d),
-            original_weights=meta["weights"],
-            weights=weights,
-            plans=unique,
-            mapping=[unique.index(p) for p in plans],
-            losses=losses,
-            correct=accuracies,
-            checks=len(errors),
-            error=float(max(errors)),
-            seconds=time.monotonic() - start,
-        )
+        row = {
+            "depth": depth,
+            "seed": seed,
+            "tag": tag,
+            "period": i + 1,
+            "quota": r["quota"],
+            "source": str(d),
+            "original_weights": meta["weights"],
+            "weights": weights,
+            "plans": unique,
+            "mapping": [unique.index(p) for p in plans],
+            "losses": losses,
+            "correct": accuracies,
+            "checks": len(errors),
+            "error": float(max(errors)),
+            "seconds": time.monotonic() - start,
+        }
         out = Path(f"{depth}_{seed}_{tag}_{i + 1:03d}.json")
         out.with_suffix(".tmp").write_text(json.dumps(row, allow_nan=False))
         out.with_suffix(".tmp").replace(out)

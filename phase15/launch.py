@@ -19,12 +19,12 @@ paths = []
 for depth in (110, 56):
     for a in ["G21", "C", "S"]:
         paths.append((depth, 42, a, locate(f"adamcf_phase11/*/run/full/{depth}/{a}")))
-for tag, suffix in dict(
-    CF="natural56/*/first",
-    SF="natural56/*/extra",
-    CP="params56/*/first",
-    SP="params56/*/second",
-).items():
+for tag, suffix in {
+    "CF": "natural56/*/first",
+    "SF": "natural56/*/extra",
+    "CP": "params56/*/first",
+    "SP": "params56/*/second",
+}.items():
     paths.append((56, 42, tag, locate("adamcf_" + suffix + "/run/full/" + tag[0])))
 for seed in (0, 1, 2, 123):
     for tag in ("G21", "CF", "SF", "CP", "SP"):
@@ -74,14 +74,14 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
         with open("monitor.jsonl", "a") as f:
             print(
                 json.dumps(
-                    dict(
-                        time=time.time(),
-                        states=n,
-                        results=results,
-                        gpus=subprocess.getoutput(
+                    {
+                        "time": time.time(),
+                        "states": n,
+                        "results": results,
+                        "gpus": subprocess.getoutput(
                             "nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv,noheader"
                         ),
-                    )
+                    }
                 ),
                 file=f,
             )
