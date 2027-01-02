@@ -67,7 +67,7 @@ def main(arm):
     for e in range(1, 201):
         start = train.tick()
         net.train()
-        xx, yy = train.augment(x, y, full, 105 + e, norm)
+        xx, yy = train.augment(x, y, full, 104 + e, norm)
         lr = opt.param_groups[0]["lr"]
         loss_sum = torch.zeros((), device="cuda")
         for xb, yb in zip(xx.split(128), yy.split(128)):
@@ -106,3 +106,4 @@ def main(arm):
 
 if __name__ == "__main__":
     main(sys.argv[1])
+
